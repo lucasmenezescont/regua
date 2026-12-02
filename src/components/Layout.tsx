@@ -6,6 +6,7 @@ import {
   BarChart3,
   TrendingUp,
   Settings,
+  UserCircle,
   LogOut,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
@@ -16,7 +17,8 @@ export type PageKey =
   | 'transactions'
   | 'comparison'
   | 'cashflow'
-  | 'settings';
+  | 'settings'
+  | 'profile';
 
 interface LayoutProps {
   activePage: PageKey;
@@ -31,6 +33,7 @@ const navItems: { key: PageKey; label: string; icon: ReactNode }[] = [
   { key: 'comparison', label: 'Comparativo', icon: <BarChart3 size={18} /> },
   { key: 'cashflow', label: 'Fluxo de Caixa', icon: <TrendingUp size={18} /> },
   { key: 'settings', label: 'Contas e Categorias', icon: <Settings size={18} /> },
+  { key: 'profile', label: 'Meu Perfil', icon: <UserCircle size={18} /> },
 ];
 
 export function Layout({ activePage, onNavigate, children }: LayoutProps) {
@@ -62,17 +65,35 @@ export function Layout({ activePage, onNavigate, children }: LayoutProps) {
                   </span>
                 </div>
               )}
-              <p className="text-xs text-slate-400 truncate max-w-[200px]">{user?.email}</p>
+              <button
+                type="button"
+                onClick={() => onNavigate('profile')}
+                className="block text-xs text-slate-400 hover:text-teal-300 truncate max-w-[200px] text-left cursor-pointer"
+                title="Abrir meu perfil"
+              >
+                {user?.email}
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={signOut}
-              className="md:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:bg-slate-800 hover:text-rose-400 transition cursor-pointer"
-            >
-              <LogOut size={15} />
-              <span>Sair</span>
-            </button>
+            <div className="flex md:hidden items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onNavigate('profile')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-slate-300 hover:bg-slate-800 hover:text-teal-300 transition cursor-pointer"
+                title="Meu Perfil"
+              >
+                <UserCircle size={15} />
+                <span>Perfil</span>
+              </button>
+              <button
+                type="button"
+                onClick={signOut}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:bg-slate-800 hover:text-rose-400 transition cursor-pointer"
+              >
+                <LogOut size={15} />
+                <span>Sair</span>
+              </button>
+            </div>
           </div>
 
           <nav className="flex md:flex-col gap-1 overflow-x-auto pb-1 md:pb-0">

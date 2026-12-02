@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Landmark,
   CreditCard,
   Tags,
   Plus,
   CheckCircle2,
-  Download,
   Upload,
+  Download,
+  Sparkles,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
@@ -18,6 +19,7 @@ import type {
   CategoryType,
 } from '../types/database';
 import { formatBRL } from '../lib/financeEngine';
+import { DEFAULT_CATEGORIES } from '../lib/defaultCategories';
 
 const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
   checking: 'Conta Corrente',
@@ -101,17 +103,12 @@ function parseNumberBR(raw: string): number {
 function parseDateFlexible(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    return trimmed;
-  }
-
-  const brMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(trimmed);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const brMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
   if (brMatch) {
     const [, dd, mm, yyyy] = brMatch;
     return `${yyyy}-${mm}-${dd}`;
   }
-
   return null;
 }
 
@@ -124,7 +121,7 @@ function parseCategoryType(raw: string): CategoryType | null {
 
 function parseCategoryPriority(raw: string): CategoryPriority | null | 'invalid' {
   const norm = normalizeStr(raw);
-  if (!norm || norm === '-' || norm === 'nenhuma') return null;
+  if (!norm) return null;
   if (['critical', 'critica', 'critico'].includes(norm)) return 'critical';
   if (['essential', 'essencial'].includes(norm)) return 'essential';
   if (['important', 'importante'].includes(norm)) return 'important';
@@ -134,12 +131,21 @@ function parseCategoryPriority(raw: string): CategoryPriority | null | 'invalid'
 }
 
 function parseAccountType(raw: string): AccountType | null {
-  const norm = normalizeStr(raw).replace(/\s+/g, '_');
-
-  if (['checking', 'conta_corrente', 'corrente', 'banco'].includes(norm)) return 'checking';
-  if (['savings', 'poupanca', 'investimento', 'investimentos'].includes(norm)) return 'savings';
-  if (['cash', 'carteira', 'dinheiro'].includes(norm)) return 'cash';
-  if (['credit_card', 'cartao_credito', 'cartao', 'credito'].includes(norm)) return 'credit_card';
+  const norm = normalizeStr(raw);
+  if (['checking', 'conta_corrente', 'conta corrente', 'corrente'].includes(norm)) {
+    return 'checking';
+  }
+  if (
+    ['savings', 'poupanca', 'investimento', 'reserva', 'poupanca / investimento'].includes(norm)
+  ) {
+    return 'savings';
+  }
+  if (['cash', 'carteira', 'dinheiro', 'carteira / dinheiro'].includes(norm)) {
+    return 'cash';
+  }
+  if (['credit_card', 'cartao_credito', 'cartao de credito', 'cartao'].includes(norm)) {
+    return 'credit_card';
+  }
   return null;
 }
 
@@ -177,13 +183,15 @@ export function SettingsPage() {
   const [catName, setCatName] = useState('');
   const [catType, setCatType] = useState<CategoryType>('expense');
   const [catClass, setCatClass] = useState('');
-  const [catPriority, setCatPriority] = useState<string>('');
+  const [catPriority, setCatPriority] = useState<CategoryPriority | ''>('essential');
   const [catColor, setCatColor] = useState('#5eead4');
+  const [seedingDefaults, setSeedingDefaults] = useState(false);
 
-  // Prévia de importação
+  // Prévia de importação CSV
   const [catPreview, setCatPreview] = useState<ParsedCategoryRow[]>([]);
   const [accPreview, setAccPreview] = useState<ParsedAccountRow[]>([]);
-  const [importing, setImporting] = useState(false);
+  const [importingCats, setImportingCats] = useState(false);
+  const [importingAccs, setImportingAccs] = useState(false);
 
   const loadData = async () => {
     if (!user) return;
@@ -208,13 +216,52 @@ export function SettingsPage() {
     loadData();
   }, [user]);
 
-  useEffect(() => {
-    if (catType === 'income') {
-      setCatPriority('');
-    }
-  }, [catType]);
+  const handleLoadDefaultCategories = async () => {
+    if (!user) return;
+    setError(null);
+    setFeedback(null);
+    setSeedingDefaults(true);
 
-  const handleCreateAccount = async (e: React.FormEvent) => {
+    const existingSet = new Set(
+      categories.map((c) => `${c.type}::${normalizeStr(c.name)}`)
+    );
+
+    const missingDefaults = DEFAULT_CATEGORIES.filter(
+      (item) => !existingSet.has(`${item.type}::${normalizeStr(item.name)}`)
+    );
+
+    if (missingDefaults.length === 0) {
+      setSeedingDefaults(false);
+      setFeedback('Todas as categorias padrão da Régua já estão cadastradas.');
+      return;
+    }
+
+    const { error: insertError } = await supabase.from('categories').insert(
+      missingDefaults.map((item) => ({
+        user_id: user.id,
+        name: item.name,
+        type: item.type,
+        class_name: item.class_name,
+        priority: item.type === 'expense' ? item.priority : null,
+        color: item.color,
+        is_active: true,
+      }))
+    );
+
+    setSeedingDefaults(false);
+
+    if (insertError) {
+      setError(insertError.message);
+      return;
+    }
+
+    setFeedback(
+      `${missingDefaults.length} categoria(s) padrão carregada(s) com sucesso.`
+    );
+    await loadData();
+  };
+
+  const handleCreateAccount = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) return;
     setError(null);
@@ -246,21 +293,21 @@ export function SettingsPage() {
     await loadData();
   };
 
-  const handleCreateCategory = async (e: React.FormEvent) => {
+  const handleCreateCategory = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) return;
     setError(null);
     setFeedback(null);
 
-    const normalizedPriority: CategoryPriority | null =
-      catType === 'expense' && catPriority ? (catPriority as CategoryPriority) : null;
+    const priorityToSave: CategoryPriority | null =
+      catType === 'expense' && catPriority ? catPriority : null;
 
     const { error: insertError } = await supabase.from('categories').insert({
       user_id: user.id,
       name: catName.trim(),
       type: catType,
       class_name: catClass.trim() || null,
-      priority: normalizedPriority,
+      priority: priorityToSave,
       color: catColor,
       is_active: true,
     });
@@ -272,12 +319,11 @@ export function SettingsPage() {
 
     setCatName('');
     setCatClass('');
-    setCatPriority('');
     setFeedback('Categoria criada com sucesso.');
     await loadData();
   };
 
-  const handleCategoryFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleCategoryFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setError(null);
@@ -296,60 +342,51 @@ export function SettingsPage() {
 
     const delimiter = detectDelimiter(lines[0]);
     const firstCols = splitCsvLine(lines[0], delimiter).map((c) => normalizeStr(c));
-    const hasHeader =
-      firstCols.includes('nome') ||
-      firstCols.includes('name') ||
-      firstCols.includes('tipo') ||
-      firstCols.includes('classe');
+    const hasHeader = firstCols.includes('nome') || firstCols.includes('tipo');
     const dataLines = hasHeader ? lines.slice(1) : lines;
-
-    const existingKeys = new Set(
-      categories.map((c) => `${normalizeStr(c.name)}::${c.type}`)
-    );
-
-    // Suporta tanto o novo formato (nome;tipo;classe;prioridade;cor)
-    // quanto o formato antigo de 3 colunas (nome;tipo;cor) caso alguém reutilize arquivo antigo
-    const isLegacyThreeCol =
-      hasHeader &&
-      firstCols.length === 3 &&
-      firstCols[2] === 'cor';
 
     const parsed: ParsedCategoryRow[] = dataLines.map((line, index) => {
       const lineNumber = index + (hasHeader ? 2 : 1);
       const cols = splitCsvLine(line, delimiter);
       const name = cols[0] || '';
-      const rawType = cols[1] || '';
-
-      const classNameRaw = isLegacyThreeCol ? '' : cols[2] || '';
-      const priorityRaw = isLegacyThreeCol ? '' : cols[3] || '';
-      const rawColor = isLegacyThreeCol ? cols[2] || '#5eead4' : cols[4] || '#5eead4';
-
-      const parsedType = parseCategoryType(rawType);
-      const parsedPriority =
-        parsedType === 'income' ? null : parseCategoryPriority(priorityRaw);
-      const validColor = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor : '#5eead4';
+      const parsedType = parseCategoryType(cols[1] || '');
+      const className = cols[2]?.trim() || null;
+      const rawPriority = cols[3] || '';
+      const color = cols[4] && /^#[0-9a-fA-F]{6}$/.test(cols[4]) ? cols[4] : '#5eead4';
 
       let rowError: string | undefined;
       if (!name) {
         rowError = 'Nome obrigatório';
       } else if (!parsedType) {
         rowError = 'Tipo inválido (use despesa ou receita)';
-      } else if (parsedPriority === 'invalid') {
-        rowError = 'Prioridade inválida (critica, essencial, importante, ajustavel, superflua)';
-      } else if (existingKeys.has(`${normalizeStr(name)}::${parsedType}`)) {
-        rowError = 'Já cadastrada';
+      }
+
+      let resolvedPriority: CategoryPriority | null = null;
+      if (!rowError && parsedType === 'expense') {
+        const prioResult = parseCategoryPriority(rawPriority);
+        if (prioResult === 'invalid') {
+          rowError = 'Prioridade inválida (use critica, essencial, importante, ajustavel ou superflua)';
+        } else {
+          resolvedPriority = prioResult;
+        }
+      }
+
+      if (!rowError && parsedType) {
+        const exists = categories.some(
+          (c) => c.type === parsedType && normalizeStr(c.name) === normalizeStr(name)
+        );
+        if (exists) {
+          rowError = 'Já cadastrada';
+        }
       }
 
       return {
         lineNumber,
         name,
         type: parsedType ?? 'expense',
-        class_name: classNameRaw.trim() || null,
-        priority:
-          parsedType === 'expense' && parsedPriority && parsedPriority !== 'invalid'
-            ? parsedPriority
-            : null,
-        color: validColor,
+        class_name: className,
+        priority: resolvedPriority,
+        color,
         error: rowError,
       };
     });
@@ -363,7 +400,7 @@ export function SettingsPage() {
     const validRows = catPreview.filter((r) => !r.error);
     if (validRows.length === 0) return;
 
-    setImporting(true);
+    setImportingCats(true);
     setError(null);
 
     const { error: insErr } = await supabase.from('categories').insert(
@@ -378,7 +415,7 @@ export function SettingsPage() {
       }))
     );
 
-    setImporting(false);
+    setImportingCats(false);
     if (insErr) {
       setError(insErr.message);
       return;
@@ -389,7 +426,7 @@ export function SettingsPage() {
     await loadData();
   };
 
-  const handleAccountFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAccountFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setError(null);
@@ -408,48 +445,42 @@ export function SettingsPage() {
 
     const delimiter = detectDelimiter(lines[0]);
     const firstCols = splitCsvLine(lines[0], delimiter).map((c) => normalizeStr(c));
-    const hasHeader =
-      firstCols.includes('nome') ||
-      firstCols.includes('name') ||
-      firstCols.includes('saldo_inicial');
+    const hasHeader = firstCols.includes('nome') || firstCols.includes('saldo_inicial');
     const dataLines = hasHeader ? lines.slice(1) : lines;
 
     const parsed: ParsedAccountRow[] = dataLines.map((line, index) => {
       const lineNumber = index + (hasHeader ? 2 : 1);
       const cols = splitCsvLine(line, delimiter);
-
       const name = cols[0] || '';
-      const accTypeParsed = parseAccountType(cols[1] || 'checking');
-      const balanceParsed = cols[2] ? parseNumberBR(cols[2]) : 0;
-      const dateParsed = cols[3] ? parseDateFlexible(cols[3]) : today;
-      const closingParsed = cols[4] ? Number(cols[4]) : null;
-      const dueParsed = cols[5] ? Number(cols[5]) : null;
+      const parsedType = parseAccountType(cols[1] || '');
+      const bal = cols[2] ? parseNumberBR(cols[2]) : 0;
+      const baseDate = parseDateFlexible(cols[3] || '') || today;
+      const cDay = cols[4] ? Number(cols[4]) : null;
+      const dDay = cols[5] ? Number(cols[5]) : null;
 
       let rowError: string | undefined;
       if (!name) {
         rowError = 'Nome obrigatório';
-      } else if (!accTypeParsed) {
+      } else if (!parsedType) {
         rowError = 'Tipo inválido (conta_corrente, poupanca, carteira, cartao_credito)';
-      } else if (Number.isNaN(balanceParsed)) {
+      } else if (Number.isNaN(bal)) {
         rowError = 'Saldo inicial inválido';
-      } else if (!dateParsed) {
-        rowError = 'Data base inválida (use AAAA-MM-DD ou DD/MM/AAAA)';
+      } else if (parsedType === 'credit_card') {
+        if (cDay !== null && (Number.isNaN(cDay) || cDay < 1 || cDay > 31)) {
+          rowError = 'Dia de fechamento inválido (1 a 31)';
+        } else if (dDay !== null && (Number.isNaN(dDay) || dDay < 1 || dDay > 31)) {
+          rowError = 'Dia de vencimento inválido (1 a 31)';
+        }
       }
 
       return {
         lineNumber,
         name,
-        type: accTypeParsed ?? 'checking',
-        initial_balance: Number.isNaN(balanceParsed) ? 0 : balanceParsed,
-        initial_balance_date: dateParsed ?? today,
-        closing_day:
-          accTypeParsed === 'credit_card' && closingParsed && !Number.isNaN(closingParsed)
-            ? closingParsed
-            : null,
-        due_day:
-          accTypeParsed === 'credit_card' && dueParsed && !Number.isNaN(dueParsed)
-            ? dueParsed
-            : null,
+        type: parsedType ?? 'checking',
+        initial_balance: Number.isNaN(bal) ? 0 : bal,
+        initial_balance_date: baseDate,
+        closing_day: parsedType === 'credit_card' && cDay ? cDay : null,
+        due_day: parsedType === 'credit_card' && dDay ? dDay : null,
         error: rowError,
       };
     });
@@ -463,7 +494,7 @@ export function SettingsPage() {
     const validRows = accPreview.filter((r) => !r.error);
     if (validRows.length === 0) return;
 
-    setImporting(true);
+    setImportingAccs(true);
     setError(null);
 
     const { error: insErr } = await supabase.from('accounts').insert(
@@ -479,7 +510,7 @@ export function SettingsPage() {
       }))
     );
 
-    setImporting(false);
+    setImportingAccs(false);
     if (insErr) {
       setError(insErr.message);
       return;
@@ -495,7 +526,7 @@ export function SettingsPage() {
       <div>
         <h2 className="text-2xl font-bold text-white">Contas e Categorias</h2>
         <p className="text-sm text-slate-400">
-          Cadastre manualmente ou importe em lote usando os modelos CSV.
+          Cadastre contas, cartões e categorias personalizadas, carregue padrões iniciais ou importe via CSV.
         </p>
       </div>
 
@@ -506,83 +537,23 @@ export function SettingsPage() {
       )}
 
       {feedback && (
-        <div className="bg-teal-950/60 border border-teal-800 text-teal-200 text-sm p-3 rounded-xl flex items-center gap-2">
+        <div className="bg-teal-950/60 border border-teal-800 text-teal-300 text-sm p-3 rounded-xl flex items-center gap-2">
           <CheckCircle2 size={16} />
           <span>{feedback}</span>
         </div>
       )}
 
-      {/* IMPORTAÇÃO RÁPIDA VIA CSV */}
+      {/* IMPORTAÇÃO EM LOTE VIA CSV */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* CSV CONTAS */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-white font-semibold text-sm">Importar Categorias (CSV)</h3>
-            <button
-              type="button"
-              onClick={() =>
-                downloadCsvTemplate(
-                  'modelo_categorias.csv',
-                  'nome;tipo;classe;prioridade;cor\nSupermercado / Mercearia;despesa;Alimentação;essencial;#5eead4\nAssinaturas Digitais;despesa;Lazer;ajustavel;#38bdf8\nTrabalho Assalariado;receita;Serviços Prestados;;#2dd4bf'
-                )
-              }
-              className="inline-flex items-center gap-1.5 text-xs text-teal-300 hover:text-teal-200 cursor-pointer"
-            >
-              <Download size={14} />
-              <span>Baixar modelo</span>
-            </button>
-          </div>
-          <p className="text-xs text-slate-400">
-            Colunas: <code>nome;tipo;classe;prioridade;cor</code> — prioridade só para despesas (receitas ficam em branco).
-          </p>
-          <label className="inline-flex items-center gap-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-2 rounded-lg cursor-pointer">
-            <Upload size={14} />
-            <span>Selecionar CSV de Categorias</span>
-            <input
-              type="file"
-              accept=".csv,text/csv"
-              onChange={handleCategoryFile}
-              className="hidden"
-            />
-          </label>
-
-          {catPreview.length > 0 && (
-            <div className="space-y-2 pt-2">
-              <div className="max-h-40 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800 text-xs">
-                {catPreview.map((row) => (
-                  <div
-                    key={row.lineNumber}
-                    className="flex items-center justify-between px-3 py-1.5 gap-2"
-                  >
-                    <span className="text-slate-200 truncate">
-                      L{row.lineNumber}: {row.name || '(sem nome)'} •{' '}
-                      {row.class_name || 'Sem classe'}
-                      {row.type === 'expense' && row.priority
-                        ? ` • ${PRIORITY_LABELS[row.priority]}`
-                        : ''}
-                    </span>
-                    {row.error ? (
-                      <span className="text-rose-400 shrink-0">{row.error}</span>
-                    ) : (
-                      <span className="text-teal-300 shrink-0">Pronta</span>
-                    )}
-                  </div>
-                ))}
-              </div>
-              <button
-                type="button"
-                disabled={importing || catPreview.every((r) => Boolean(r.error))}
-                onClick={handleImportCategories}
-                className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
-              >
-                {importing ? 'Importando...' : 'Confirmar Importação de Categorias'}
-              </button>
+            <div>
+              <h3 className="text-white font-semibold text-sm">Importar Contas / Cartões (CSV)</h3>
+              <p className="text-xs text-slate-400">
+                Colunas: <code>nome;tipo;saldo_inicial;data_base;dia_fechamento;dia_vencimento</code>
+              </p>
             </div>
-          )}
-        </div>
-
-        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-white font-semibold text-sm">Importar Contas e Cartões (CSV)</h3>
             <button
               type="button"
               onClick={() =>
@@ -591,24 +562,17 @@ export function SettingsPage() {
                   `nome;tipo;saldo_inicial;data_base;dia_fechamento;dia_vencimento\nConta Corrente;conta_corrente;1500.00;${today};;\nCartão Nubank;cartao_credito;0.00;${today};28;5`
                 )
               }
-              className="inline-flex items-center gap-1.5 text-xs text-teal-300 hover:text-teal-200 cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
             >
               <Download size={14} />
               <span>Baixar modelo</span>
             </button>
           </div>
-          <p className="text-xs text-slate-400">
-            Tipos: <code>conta_corrente</code>, <code>poupanca</code>, <code>carteira</code>, <code>cartao_credito</code>.
-          </p>
+
           <label className="inline-flex items-center gap-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-2 rounded-lg cursor-pointer">
             <Upload size={14} />
             <span>Selecionar CSV de Contas</span>
-            <input
-              type="file"
-              accept=".csv,text/csv"
-              onChange={handleAccountFile}
-              className="hidden"
-            />
+            <input type="file" accept=".csv,text/csv" onChange={handleAccountFile} className="hidden" />
           </label>
 
           {accPreview.length > 0 && (
@@ -617,7 +581,7 @@ export function SettingsPage() {
                 {accPreview.map((row) => (
                   <div key={row.lineNumber} className="flex items-center justify-between px-3 py-1.5">
                     <span className="text-slate-200">
-                      L{row.lineNumber}: {row.name || '(sem nome)'} • {formatBRL(row.initial_balance)}
+                      L{row.lineNumber}: {row.name} ({formatBRL(row.initial_balance)})
                     </span>
                     {row.error ? (
                       <span className="text-rose-400">{row.error}</span>
@@ -629,11 +593,70 @@ export function SettingsPage() {
               </div>
               <button
                 type="button"
-                disabled={importing || accPreview.every((r) => Boolean(r.error))}
+                disabled={importingAccs || accPreview.every((r) => Boolean(r.error))}
                 onClick={handleImportAccounts}
                 className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
               >
-                {importing ? 'Importando...' : 'Confirmar Importação de Contas'}
+                {importingAccs ? 'Importando...' : 'Confirmar Importação de Contas'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* CSV CATEGORIAS */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-white font-semibold text-sm">Importar Categorias (CSV)</h3>
+              <p className="text-xs text-slate-400">
+                Colunas: <code>nome;tipo;classe;prioridade;cor</code>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                downloadCsvTemplate(
+                  'modelo_categorias.csv',
+                  'nome;tipo;classe;prioridade;cor\nSupermercado / Mercearia;despesa;Alimentação;essencial;#5eead4\nAssinaturas Digitais;despesa;Lazer;ajustavel;#38bdf8\nTrabalho Assalariado;receita;Serviços Prestados;;#2dd4bf'
+                )
+              }
+              className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+            >
+              <Download size={14} />
+              <span>Baixar modelo</span>
+            </button>
+          </div>
+
+          <label className="inline-flex items-center gap-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-2 rounded-lg cursor-pointer">
+            <Upload size={14} />
+            <span>Selecionar CSV de Categorias</span>
+            <input type="file" accept=".csv,text/csv" onChange={handleCategoryFile} className="hidden" />
+          </label>
+
+          {catPreview.length > 0 && (
+            <div className="space-y-2 pt-2">
+              <div className="max-h-40 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800 text-xs">
+                {catPreview.map((row) => (
+                  <div key={row.lineNumber} className="flex items-center justify-between px-3 py-1.5">
+                    <span className="text-slate-200">
+                      L{row.lineNumber}: {row.name} ({row.type === 'income' ? 'Receita' : 'Despesa'}
+                      {row.class_name ? ` • ${row.class_name}` : ''})
+                    </span>
+                    {row.error ? (
+                      <span className="text-rose-400">{row.error}</span>
+                    ) : (
+                      <span className="text-teal-300">Pronta</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={importingCats || catPreview.every((r) => Boolean(r.error))}
+                onClick={handleImportCategories}
+                className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
+              >
+                {importingCats ? 'Importando...' : 'Confirmar Importação de Categorias'}
               </button>
             </div>
           )}
@@ -659,7 +682,7 @@ export function SettingsPage() {
               value={accName}
               onChange={(e) => setAccName(e.target.value)}
               placeholder="Ex.: Conta Corrente Inter, Cartão Nubank"
-              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
             />
           </div>
 
@@ -669,7 +692,7 @@ export function SettingsPage() {
               <select
                 value={accType}
                 onChange={(e) => setAccType(e.target.value as AccountType)}
-                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
               >
                 <option value="checking">Conta Corrente</option>
                 <option value="savings">Poupança / Investimento</option>
@@ -688,7 +711,7 @@ export function SettingsPage() {
                 required
                 value={initialBalance}
                 onChange={(e) => setInitialBalance(e.target.value)}
-                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
               />
             </div>
           </div>
@@ -701,7 +724,7 @@ export function SettingsPage() {
                 required
                 value={initialBalanceDate}
                 onChange={(e) => setInitialBalanceDate(e.target.value)}
-                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
               />
             </div>
 
@@ -716,7 +739,7 @@ export function SettingsPage() {
                     value={closingDay}
                     onChange={(e) => setClosingDay(e.target.value)}
                     placeholder="Ex.: 28"
-                    className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                    className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
                   />
                 </div>
                 <div>
@@ -728,7 +751,7 @@ export function SettingsPage() {
                     value={dueDay}
                     onChange={(e) => setDueDay(e.target.value)}
                     placeholder="Ex.: 5"
-                    className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                    className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
                   />
                 </div>
               </>
@@ -786,21 +809,33 @@ export function SettingsPage() {
           onSubmit={handleCreateCategory}
           className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
         >
-          <div className="flex items-center gap-2 text-white font-semibold">
-            <Tags size={18} className="text-teal-300" />
-            <h3>Nova Categoria</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-white font-semibold">
+              <Tags size={18} className="text-sky-400" />
+              <h3>Nova Categoria</h3>
+            </div>
+
+            <button
+              type="button"
+              disabled={seedingDefaults}
+              onClick={handleLoadDefaultCategories}
+              className="inline-flex items-center gap-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 text-teal-300 font-medium px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-50"
+            >
+              <Sparkles size={13} />
+              <span>{seedingDefaults ? 'Carregando...' : 'Carregar categorias padrão'}</span>
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="sm:col-span-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
               <label className="block text-xs text-slate-400 mb-1">Nome da Categoria</label>
               <input
                 type="text"
                 required
                 value={catName}
                 onChange={(e) => setCatName(e.target.value)}
-                placeholder="Ex.: Ração – Gatos, Supermercado"
-                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                placeholder="Ex.: Assinaturas Digitais, Salário"
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
               />
             </div>
 
@@ -808,8 +843,16 @@ export function SettingsPage() {
               <label className="block text-xs text-slate-400 mb-1">Tipo</label>
               <select
                 value={catType}
-                onChange={(e) => setCatType(e.target.value as CategoryType)}
-                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                onChange={(e) => {
+                  const nextType = e.target.value as CategoryType;
+                  setCatType(nextType);
+                  if (nextType === 'income') {
+                    setCatPriority('');
+                  } else if (!catPriority) {
+                    setCatPriority('essential');
+                  }
+                }}
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
               >
                 <option value="expense">Despesa</option>
                 <option value="income">Receita</option>
@@ -817,35 +860,27 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div
-            className={`grid grid-cols-1 gap-3 ${
-              catType === 'expense' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
-            }`}
-          >
-            <div className={catType === 'income' ? 'sm:col-span-1' : ''}>
-              <label className="block text-xs text-slate-400 mb-1">Classe (visão sintética)</label>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Classe (agrupamento)</label>
               <input
                 type="text"
                 value={catClass}
                 onChange={(e) => setCatClass(e.target.value)}
-                placeholder={
-                  catType === 'expense'
-                    ? 'Ex.: Moradia, Alimentação'
-                    : 'Ex.: Serviços Prestados, Rendimentos'
-                }
-                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                placeholder="Ex.: Moradia, Lazer"
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
               />
             </div>
 
             {catType === 'expense' && (
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Prioridade (opcional)</label>
+                <label className="block text-xs text-slate-400 mb-1">Prioridade</label>
                 <select
                   value={catPriority}
-                  onChange={(e) => setCatPriority(e.target.value)}
-                  className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-teal-400"
+                  onChange={(e) => setCatPriority(e.target.value as CategoryPriority | '')}
+                  className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
                 >
-                  <option value="">Sem prioridade definida</option>
+                  <option value="">Sem prioridade</option>
                   <option value="critical">Crítica</option>
                   <option value="essential">Essencial</option>
                   <option value="important">Importante</option>
@@ -855,7 +890,7 @@ export function SettingsPage() {
               </div>
             )}
 
-            <div className="flex items-end gap-2 pb-1">
+            <div className="flex items-center gap-3">
               <label className="text-xs text-slate-400">Cor:</label>
               <input
                 type="color"
@@ -868,7 +903,7 @@ export function SettingsPage() {
 
           <button
             type="submit"
-            className="inline-flex items-center gap-2 bg-teal-400 hover:bg-teal-300 text-slate-950 text-sm font-semibold px-4 py-2 rounded-lg cursor-pointer"
+            className="inline-flex items-center gap-2 bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer"
           >
             <Plus size={16} />
             <span>Salvar Categoria</span>
@@ -876,40 +911,69 @@ export function SettingsPage() {
         </form>
 
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-          <h3 className="text-white font-semibold mb-4">Categorias Cadastradas</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {categories.map((cat) => (
-              <div
-                key={cat.id}
-                className="flex items-center justify-between gap-2 bg-slate-800/70 border border-slate-700/60 rounded-xl px-3 py-2.5"
+          <div className="flex items-center justify-between gap-2 mb-4">
+            <h3 className="text-white font-semibold">Categorias Cadastradas</h3>
+            {!loading && categories.length === 0 && (
+              <button
+                type="button"
+                disabled={seedingDefaults}
+                onClick={handleLoadDefaultCategories}
+                className="text-xs text-teal-300 hover:underline cursor-pointer"
               >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className="w-3 h-3 rounded-full inline-block shrink-0"
-                      style={{ backgroundColor: cat.color }}
-                    />
-                    <span className="text-sm text-white truncate">{cat.name}</span>
-                  </div>
-                  <p className="text-[11px] text-slate-400 pl-5 truncate">
-                    {cat.class_name || 'Sem classe'}
-                    {cat.type === 'expense' && cat.priority
-                      ? ` • ${PRIORITY_LABELS[cat.priority]}`
-                      : ''}
-                  </p>
-                </div>
-                <span
-                  className={`text-xs px-2 py-0.5 rounded shrink-0 ${
-                    cat.type === 'income'
-                      ? 'bg-teal-950 text-teal-300'
-                      : 'bg-rose-950 text-rose-300'
-                  }`}
-                >
-                  {cat.type === 'income' ? 'Receita' : 'Despesa'}
-                </span>
-              </div>
-            ))}
+                Começar com sugestões
+              </button>
+            )}
           </div>
+
+          {categories.length === 0 && !loading ? (
+            <div className="rounded-xl border border-dashed border-slate-700 p-4 text-xs text-slate-400 space-y-2">
+              <p>Nenhuma categoria cadastrada ainda para este usuário.</p>
+              <button
+                type="button"
+                disabled={seedingDefaults}
+                onClick={handleLoadDefaultCategories}
+                className="inline-flex items-center gap-1.5 bg-teal-400 hover:bg-teal-300 text-slate-950 font-semibold px-3 py-1.5 rounded-lg cursor-pointer"
+              >
+                <Sparkles size={13} />
+                <span>Carregar categorias padrão da Régua</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[420px] overflow-y-auto pr-1">
+              {categories.map((cat) => (
+                <div
+                  key={cat.id}
+                  className="flex items-center justify-between gap-2 bg-slate-800/70 border border-slate-700/60 rounded-xl px-3 py-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-3 h-3 rounded-full inline-block shrink-0"
+                        style={{ backgroundColor: cat.color }}
+                      />
+                      <span className="text-sm text-white truncate">{cat.name}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 pl-5 truncate">
+                      {cat.class_name || 'Sem classe'}
+                      {cat.type === 'expense' && cat.priority
+                        ? ` • ${PRIORITY_LABELS[cat.priority]}`
+                        : ''}
+                    </p>
+                  </div>
+
+                  <span
+                    className={`text-xs px-2 py-0.5 rounded shrink-0 ${
+                      cat.type === 'income'
+                        ? 'bg-teal-950 text-teal-300'
+                        : 'bg-rose-950 text-rose-300'
+                    }`}
+                  >
+                    {cat.type === 'income' ? 'Receita' : 'Despesa'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </section>
     </div>

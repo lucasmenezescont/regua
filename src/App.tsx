@@ -8,6 +8,7 @@ import { TransactionsPage } from './pages/TransactionsPage';
 import { ComparisonPage } from './pages/ComparisonPage';
 import { CashFlowPage } from './pages/CashFlowPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { ProfilePage } from './pages/ProfilePage';
 
 function AppContent() {
   const { user, loading } = useAuth();
@@ -33,6 +34,7 @@ function AppContent() {
       {activePage === 'comparison' && <ComparisonPage />}
       {activePage === 'cashflow' && <CashFlowPage />}
       {activePage === 'settings' && <SettingsPage />}
+      {activePage === 'profile' && <ProfilePage />}
     </Layout>
   );
 }

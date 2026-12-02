@@ -66,3 +66,9 @@ export interface Transaction {
   description: string | null;
   status: TransactionStatus;
 }
+export interface Profile {
+  id: string;
+  full_name: string | null;
+  created_at?: string;
+  updated_at?: string;
+}

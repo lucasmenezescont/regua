@@ -1,5 +1,16 @@
-import { useEffect, useState } from 'react';
-import { Plus, Pencil, Check, X, Download, Upload, CheckCircle2 } from 'lucide-react';
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  Plus,
+  Pencil,
+  Check,
+  X,
+  Download,
+  Upload,
+  CheckCircle2,
+  Trash2,
+  CopyPlus,
+  CalendarRange,
+} from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import type { Budget, Category, CategoryType } from '../types/database';
@@ -86,6 +97,16 @@ function downloadCsvTemplate(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
+function getPreviousMonthPeriod(currentYear: number, currentMonth: number): {
+  year: number;
+  month: number;
+} {
+  if (currentMonth === 1) {
+    return { year: currentYear - 1, month: 12 };
+  }
+  return { year: currentYear, month: currentMonth - 1 };
+}
+
 export function BudgetsPage() {
   const { user } = useAuth();
   const now = new Date();
@@ -104,16 +125,27 @@ export function BudgetsPage() {
   const [initialAmount, setInitialAmount] = useState('');
   const [counterparty, setCounterparty] = useState('');
   const [notes, setNotes] = useState('');
+  const [repeatPickerOpen, setRepeatPickerOpen] = useState(false);
+  const [selectedMonths, setSelectedMonths] = useState<number[]>([now.getMonth() + 1]);
+  const [creating, setCreating] = useState(false);
+
+  // Copiar do mês anterior
+  const [copyingPrev, setCopyingPrev] = useState(false);
 
   // Retificação inline
   const [editingId, setEditingId] = useState<string | null>(null);
   const [rectifiedInput, setRectifiedInput] = useState<string>('');
+
+  // Confirmação de exclusão inline
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Importação CSV
   const [budPreview, setBudPreview] = useState<ParsedBudgetRow[]>([]);
   const [importing, setImporting] = useState(false);
 
   const availableCategories = categories.filter((c) => c.is_active && c.type === type);
+  const prevPeriod = getPreviousMonthPeriod(year, month);
 
   const loadData = async () => {
     if (!user) return;
@@ -150,11 +182,34 @@ export function BudgetsPage() {
   }, [user, year, month]);
 
   useEffect(() => {
+    setSelectedMonths((prev) => (prev.includes(month) ? prev : [month, ...prev]));
+  }, [month]);
+
+  useEffect(() => {
     const first = categories.find((c) => c.is_active && c.type === type);
     setCategoryId(first ? first.id : '');
   }, [type, categories]);
 
-  const handleCreateBudget = async (e: React.FormEvent) => {
+  const toggleMonthSelection = (m: number) => {
+    setSelectedMonths((prev) => {
+      if (prev.includes(m)) {
+        if (m === month && prev.length === 1) return prev;
+        return prev.filter((item) => item !== m);
+      }
+      return [...prev, m].sort((a, b) => a - b);
+    });
+  };
+
+  const selectRemainingMonths = () => {
+    const remaining = Array.from({ length: 12 - month + 1 }, (_, i) => month + i);
+    setSelectedMonths(remaining);
+  };
+
+  const clearExtraMonths = () => {
+    setSelectedMonths([month]);
+  };
+
+  const handleCreateBudget = async (e: FormEvent) => {
     e.preventDefault();
     if (!user || !categoryId) return;
     setError(null);
@@ -166,30 +221,125 @@ export function BudgetsPage() {
       return;
     }
 
-    const { error: insertError } = await supabase.from('budgets').insert({
+    setCreating(true);
+
+    const targetMonths = Array.from(new Set([month, ...selectedMonths])).sort(
+      (a, b) => a - b
+    );
+
+    const cleanCounterparty = counterparty.trim() || null;
+    const cleanNotes = notes.trim() || null;
+
+    const rowsToInsert = targetMonths.map((targetMonth) => ({
       user_id: user.id,
       year,
-      month,
+      month: targetMonth,
       category_id: categoryId,
       type,
       initial_amount: parsed,
       rectified_amount: null,
-      counterparty: counterparty.trim() || null,
-      notes: notes.trim() || null,
-    });
+      counterparty: cleanCounterparty,
+      notes: cleanNotes,
+    }));
+
+    const { error: insertError } = await supabase.from('budgets').insert(rowsToInsert);
+
+    setCreating(false);
 
     if (insertError) {
       setError(insertError.message);
       return;
     }
 
+    const labels = targetMonths.map((m) => `${MONTHS[m - 1]}/${year}`).join(', ');
     setInitialAmount('');
     setCounterparty('');
     setNotes('');
+    setSelectedMonths([month]);
+    setRepeatPickerOpen(false);
+    setFeedback(
+      rowsToInsert.length > 1
+        ? `Orçamento lançado para ${rowsToInsert.length} meses (${labels}).`
+        : 'Item de orçamento adicionado.'
+    );
+    await loadData();
+  };
+
+  const handleCopyFromPreviousMonth = async () => {
+    if (!user) return;
+    setError(null);
+    setFeedback(null);
+    setCopyingPrev(true);
+
+    const { data: prevBudgets, error: prevErr } = await supabase
+      .from('budgets')
+      .select('*')
+      .eq('year', prevPeriod.year)
+      .eq('month', prevPeriod.month);
+
+    if (prevErr) {
+      setCopyingPrev(false);
+      setError(prevErr.message);
+      return;
+    }
+
+    const sourceList = prevBudgets ?? [];
+    if (sourceList.length === 0) {
+      setCopyingPrev(false);
+      setError(
+        `Nenhum item de orçamento encontrado em ${MONTHS[prevPeriod.month - 1]}/${prevPeriod.year}.`
+      );
+      return;
+    }
+
+    const existingKeys = new Set(
+      budgets.map(
+        (b) =>
+          `${b.category_id}::${b.type}::${normalizeStr(b.counterparty || '')}::${normalizeStr(b.notes || '')}`
+      )
+    );
+
+    const newRows = sourceList
+      .filter((item) => {
+        const key = `${item.category_id}::${item.type}::${normalizeStr(item.counterparty || '')}::${normalizeStr(item.notes || '')}`;
+        return !existingKeys.has(key);
+      })
+      .map((item) => ({
+        user_id: user.id,
+        year,
+        month,
+        category_id: item.category_id,
+        type: item.type,
+        initial_amount: Number(item.rectified_amount ?? item.initial_amount),
+        rectified_amount: null,
+        counterparty: item.counterparty,
+        notes: item.notes,
+      }));
+
+    if (newRows.length === 0) {
+      setCopyingPrev(false);
+      setFeedback(
+        `Todos os itens de ${MONTHS[prevPeriod.month - 1]}/${prevPeriod.year} já constam em ${MONTHS[month - 1]}/${year}.`
+      );
+      return;
+    }
+
+    const { error: insErr } = await supabase.from('budgets').insert(newRows);
+    setCopyingPrev(false);
+
+    if (insErr) {
+      setError(insErr.message);
+      return;
+    }
+
+    setFeedback(
+      `${newRows.length} item(ns) copiado(s) de ${MONTHS[prevPeriod.month - 1]}/${prevPeriod.year} para ${MONTHS[month - 1]}/${year}.`
+    );
     await loadData();
   };
 
   const startRectify = (item: Budget) => {
+    setConfirmDeleteId(null);
     setEditingId(item.id);
     setRectifiedInput(String(item.rectified_amount ?? item.initial_amount));
   };
@@ -215,7 +365,33 @@ export function BudgetsPage() {
     await loadData();
   };
 
-  const handleBudgetFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const requestDelete = (id: string) => {
+    setEditingId(null);
+    setError(null);
+    setFeedback(null);
+    setConfirmDeleteId(id);
+  };
+
+  const handleDeleteBudget = async (id: string) => {
+    setDeletingId(id);
+    setError(null);
+    setFeedback(null);
+
+    const { error: delError } = await supabase.from('budgets').delete().eq('id', id);
+
+    setDeletingId(null);
+    setConfirmDeleteId(null);
+
+    if (delError) {
+      setError(delError.message);
+      return;
+    }
+
+    setFeedback('Item de orçamento excluído com sucesso.');
+    await loadData();
+  };
+
+  const handleBudgetFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setError(null);
@@ -337,17 +513,36 @@ export function BudgetsPage() {
     .filter((b) => b.type === 'expense')
     .reduce((s, b) => s + Number(b.rectified_amount ?? b.initial_amount), 0);
 
+  const activeTargetMonths = Array.from(new Set([month, ...selectedMonths])).sort(
+    (a, b) => a - b
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-2xl font-bold text-white">Orçamento Planejado e Retificado</h2>
           <p className="text-sm text-slate-400">
-            Lance o orçamento inicial por categoria, retifique ou importe em lote via CSV.
+            Lance mês a mês, repita nos meses escolhidos, copie do mês anterior, retifique ou importe via CSV.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={copyingPrev}
+            onClick={handleCopyFromPreviousMonth}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 px-3 py-2 text-xs font-medium text-teal-300 transition cursor-pointer"
+            title={`Copiar itens de ${MONTHS[prevPeriod.month - 1]}/${prevPeriod.year}`}
+          >
+            <CopyPlus size={15} />
+            <span>
+              {copyingPrev
+                ? 'Copiando...'
+                : `Copiar de ${MONTHS[prevPeriod.month - 1]}/${prevPeriod.year}`}
+            </span>
+          </button>
+
           <select
             value={month}
             onChange={(e) => setMonth(Number(e.target.value))}
@@ -376,7 +571,7 @@ export function BudgetsPage() {
       )}
 
       {feedback && (
-        <div className="bg-emerald-950/60 border border-emerald-800 text-emerald-300 text-sm p-3 rounded-xl flex items-center gap-2">
+        <div className="bg-teal-950/60 border border-teal-800 text-teal-300 text-sm p-3 rounded-xl flex items-center gap-2">
           <CheckCircle2 size={16} />
           <span>{feedback}</span>
         </div>
@@ -397,7 +592,7 @@ export function BudgetsPage() {
               onClick={() =>
                 downloadCsvTemplate(
                   'modelo_orcamento.csv',
-                  `ano;mes;categoria;tipo;orcado_inicial;orcado_retificado;fornecedor;observacao\n${year};${month};Assinaturas;despesa;100.00;80.00;Spotify;Plano mensal`
+                  `ano;mes;categoria;tipo;orcado_inicial;orcado_retificado;fornecedor;observacao\n${year};${month};Assinaturas Digitais;despesa;100.00;80.00;Spotify;Plano mensal`
                 )
               }
               className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
@@ -435,7 +630,7 @@ export function BudgetsPage() {
               type="button"
               disabled={importing || budPreview.every((r) => Boolean(r.error))}
               onClick={handleImportBudgets}
-              className="bg-teal-400 text-slate-950 hover:bg-teal-300 disabled:opacity-40 text-white text-xs font-medium px-3.5 py-2 rounded-lg cursor-pointer"
+              className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
             >
               {importing ? 'Importando...' : 'Confirmar Importação de Orçamento'}
             </button>
@@ -456,68 +651,154 @@ export function BudgetsPage() {
 
       <form
         onSubmit={handleCreateBudget}
-        className="bg-slate-900 border border-slate-800 rounded-2xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
+        className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
       >
-        <div>
-          <label className="block text-xs text-slate-400 mb-1">Tipo</label>
-          <select
-            value={type}
-            onChange={(e) => setType(e.target.value as CategoryType)}
-            className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Tipo</label>
+            <select
+              value={type}
+              onChange={(e) => setType(e.target.value as CategoryType)}
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="expense">Despesa</option>
+              <option value="income">Receita</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Categoria</label>
+            <select
+              value={categoryId}
+              onChange={(e) => setCategoryId(e.target.value)}
+              required
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            >
+              {availableCategories.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Orçado Inicial (R$)</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              required
+              value={initialAmount}
+              onChange={(e) => setInitialAmount(e.target.value)}
+              placeholder="1000.00"
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Fornecedor / Item (opcional)</label>
+            <input
+              type="text"
+              value={counterparty}
+              onChange={(e) => setCounterparty(e.target.value)}
+              placeholder="Ex.: Spotify ou em branco"
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={creating}
+            className="inline-flex items-center justify-center gap-2 bg-teal-400 hover:bg-teal-300 disabled:opacity-50 text-slate-950 text-sm font-semibold px-4 py-2 rounded-lg cursor-pointer"
           >
-            <option value="expense">Despesa</option>
-            <option value="income">Receita</option>
-          </select>
+            <Plus size={16} />
+            <span>{creating ? 'Salvando...' : 'Adicionar'}</span>
+          </button>
         </div>
 
-        <div>
-          <label className="block text-xs text-slate-400 mb-1">Categoria</label>
-          <select
-            value={categoryId}
-            onChange={(e) => setCategoryId(e.target.value)}
-            required
-            className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-800/70">
+          <div className="flex-1 min-w-[200px]">
+            <label className="sr-only">Observação opcional</label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Observação opcional (ex.: reajuste previsto, parcela...)"
+              className="w-full rounded-lg bg-slate-800/70 border border-slate-700/80 px-3 py-1.5 text-xs text-white"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setRepeatPickerOpen((open) => !open)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+              activeTargetMonths.length > 1 || repeatPickerOpen
+                ? 'bg-teal-950/70 border-teal-700 text-teal-300'
+                : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:text-white'
+            }`}
           >
-            {availableCategories.map((cat) => (
-              <option key={cat.id} value={cat.id}>
-                {cat.name}
-              </option>
-            ))}
-          </select>
+            <CalendarRange size={14} />
+            <span>
+              Repetir
+              {activeTargetMonths.length > 1
+                ? ` (${activeTargetMonths.length} meses)`
+                : ''}
+            </span>
+          </button>
         </div>
 
-        <div>
-          <label className="block text-xs text-slate-400 mb-1">Orçado Inicial (R$)</label>
-          <input
-            type="number"
-            step="0.01"
-            min="0"
-            required
-            value={initialAmount}
-            onChange={(e) => setInitialAmount(e.target.value)}
-            placeholder="1000.00"
-            className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
-          />
-        </div>
+        {repeatPickerOpen && (
+          <div className="rounded-xl bg-slate-800/60 border border-slate-700/80 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-slate-300">
+                Selecione os meses de <strong className="text-white">{year}</strong> para repetir este item:
+              </p>
+              <div className="flex items-center gap-3 text-xs">
+                <button
+                  type="button"
+                  onClick={selectRemainingMonths}
+                  className="text-teal-300 hover:underline cursor-pointer"
+                >
+                  {MONTHS[month - 1]} a Dez/{year}
+                </button>
+                <button
+                  type="button"
+                  onClick={clearExtraMonths}
+                  className="text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  Apenas {MONTHS[month - 1]}
+                </button>
+              </div>
+            </div>
 
-        <div>
-          <label className="block text-xs text-slate-400 mb-1">Fornecedor / Item (opcional)</label>
-          <input
-            type="text"
-            value={counterparty}
-            onChange={(e) => setCounterparty(e.target.value)}
-            placeholder="Ex.: Spotify ou em branco"
-            className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
-          />
-        </div>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+              {MONTHS.map((label, idx) => {
+                const mNum = idx + 1;
+                const isSelected = activeTargetMonths.includes(mNum);
+                const isCurrentMonth = mNum === month;
 
-        <button
-          type="submit"
-          className="inline-flex items-center justify-center gap-2 bg-teal-400 text-slate-950 hover:bg-teal-300 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer"
-        >
-          <Plus size={16} />
-          <span>Adicionar</span>
-        </button>
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => toggleMonthSelection(mNum)}
+                    className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                      isSelected
+                        ? 'bg-teal-400/15 border-teal-400 text-teal-200'
+                        : 'bg-slate-900/70 border-slate-700 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span>{label}</span>
+                    {isCurrentMonth && (
+                      <span className="text-[10px] text-teal-300/80">base</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </form>
 
       <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-x-auto">
@@ -540,15 +821,20 @@ export function BudgetsPage() {
               {budgets.map((item) => {
                 const cat = categoryMap.get(item.category_id);
                 const isEditing = editingId === item.id;
+                const isConfirmingDelete = confirmDeleteId === item.id;
+                const isDeleting = deletingId === item.id;
                 const currentRectified = item.rectified_amount ?? item.initial_amount;
 
                 return (
-                  <tr key={item.id}>
+                  <tr
+                    key={item.id}
+                    className={isConfirmingDelete ? 'bg-rose-950/20' : undefined}
+                  >
                     <td className="py-3 px-4 font-medium text-white">
                       {cat?.name ?? 'Categoria'}
                     </td>
                     <td className="py-3 px-4 text-slate-400">
-                      {item.counterparty || item.notes || '—'}
+                      {[item.counterparty, item.notes].filter(Boolean).join(' • ') || '—'}
                     </td>
                     <td className="py-3 px-4 text-right text-slate-300">
                       {formatBRL(Number(item.initial_amount))}
@@ -561,7 +847,7 @@ export function BudgetsPage() {
                           min="0"
                           value={rectifiedInput}
                           onChange={(e) => setRectifiedInput(e.target.value)}
-                          className="w-28 rounded bg-slate-800 border border-teal-300 px-2 py-1 text-right text-white text-sm"
+                          className="w-28 rounded bg-slate-800 border border-teal-400 px-2 py-1 text-right text-white text-sm"
                         />
                       ) : (
                         formatBRL(Number(currentRectified))
@@ -571,13 +857,15 @@ export function BudgetsPage() {
                       {isEditing ? (
                         <div className="inline-flex items-center gap-1.5">
                           <button
+                            type="button"
                             onClick={() => saveRectification(item.id)}
-                            className="p-1.5 rounded bg-teal-400 text-slate-950 text-white hover:bg-teal-300 cursor-pointer"
+                            className="p-1.5 rounded bg-teal-400 text-slate-950 hover:bg-teal-300 cursor-pointer"
                             title="Salvar retificação"
                           >
                             <Check size={14} />
                           </button>
                           <button
+                            type="button"
                             onClick={() => setEditingId(null)}
                             className="p-1.5 rounded bg-slate-700 text-slate-200 hover:bg-slate-600 cursor-pointer"
                             title="Cancelar"
@@ -585,14 +873,48 @@ export function BudgetsPage() {
                             <X size={14} />
                           </button>
                         </div>
+                      ) : isConfirmingDelete ? (
+                        <div className="inline-flex items-center gap-2">
+                          <span className="text-xs text-rose-300 font-medium">
+                            Confirmar exclusão?
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => handleDeleteBudget(item.id)}
+                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            {isDeleting ? 'Excluindo...' : 'Sim, excluir'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
                       ) : (
-                        <button
-                          onClick={() => startRectify(item)}
-                          className="inline-flex items-center gap-1 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
-                        >
-                          <Pencil size={13} />
-                          <span>Retificar</span>
-                        </button>
+                        <div className="inline-flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => startRectify(item)}
+                            className="inline-flex items-center gap-1 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+                          >
+                            <Pencil size={13} />
+                            <span>Retificar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => requestDelete(item.id)}
+                            className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-rose-400 cursor-pointer"
+                            title="Excluir item de orçamento"
+                          >
+                            <Trash2 size={13} />
+                            <span>Excluir</span>
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>
