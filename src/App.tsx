@@ -1,0 +1,46 @@
+import { useState } from 'react';
+import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { AuthForm } from './components/AuthForm';
+import { Layout, type PageKey } from './components/Layout';
+import { DashboardPage } from './pages/DashboardPage';
+import { BudgetsPage } from './pages/BudgetsPage';
+import { TransactionsPage } from './pages/TransactionsPage';
+import { ComparisonPage } from './pages/ComparisonPage';
+import { CashFlowPage } from './pages/CashFlowPage';
+import { SettingsPage } from './pages/SettingsPage';
+
+function AppContent() {
+  const { user, loading } = useAuth();
+  const [activePage, setActivePage] = useState<PageKey>('dashboard');
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-950 text-slate-300 text-sm">
+        Carregando sessão...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthForm />;
+  }
+
+  return (
+    <Layout activePage={activePage} onNavigate={setActivePage}>
+      {activePage === 'dashboard' && <DashboardPage />}
+      {activePage === 'budgets' && <BudgetsPage />}
+      {activePage === 'transactions' && <TransactionsPage />}
+      {activePage === 'comparison' && <ComparisonPage />}
+      {activePage === 'cashflow' && <CashFlowPage />}
+      {activePage === 'settings' && <SettingsPage />}
+    </Layout>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppContent />
+    </AuthProvider>
+  );
+}

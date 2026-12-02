@@ -1,0 +1,914 @@
+import { useEffect, useState } from 'react';
+import {
+  Plus,
+  ArrowRightLeft,
+  HandCoins,
+  Trash2,
+  Download,
+  Upload,
+  CheckCircle2,
+} from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import { useAuth } from '../contexts/AuthContext';
+import type {
+  Account,
+  Category,
+  Transaction,
+  TransactionStatus,
+  TransactionType,
+} from '../types/database';
+import { formatBRL, getReimbursementSummary } from '../lib/financeEngine';
+
+interface ParsedTransactionRow {
+  lineNumber: number;
+  type: 'expense' | 'income' | 'transfer';
+  accountId: string | null;
+  accountName: string;
+  toAccountId: string | null;
+  toAccountName: string;
+  categoryId: string | null;
+  categoryName: string;
+  amount: number;
+  transactionDate: string;
+  competenceDate: string;
+  expectedReimbursement: number;
+  counterparty: string | null;
+  description: string | null;
+  status: TransactionStatus;
+  error?: string;
+}
+
+function normalizeStr(val: string): string {
+  return val
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function detectDelimiter(headerLine: string): string {
+  const semi = (headerLine.match(/;/g) || []).length;
+  const comma = (headerLine.match(/,/g) || []).length;
+  return semi >= comma ? ';' : ',';
+}
+
+function splitCsvLine(line: string, delimiter: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === delimiter && !inQuotes) {
+      result.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  result.push(current.trim());
+  return result.map((v) => v.replace(/^"|"$/g, '').trim());
+}
+
+function parseNumberBR(raw: string): number {
+  const cleaned = raw.replace(/\s+/g, '').replace('R$', '');
+  if (!cleaned) return NaN;
+  if (cleaned.includes(',') && cleaned.includes('.')) {
+    return Number(cleaned.replace(/\./g, '').replace(',', '.'));
+  }
+  return Number(cleaned.replace(',', '.'));
+}
+
+function parseDateFlexible(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  const brMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(trimmed);
+  if (brMatch) {
+    const [, dd, mm, yyyy] = brMatch;
+    return `${yyyy}-${mm}-${dd}`;
+  }
+
+  return null;
+}
+
+function parseImportTxType(raw: string): 'expense' | 'income' | 'transfer' | null {
+  const norm = normalizeStr(raw);
+  if (['expense', 'despesa', 'saida', 'gasto', 'd'].includes(norm)) return 'expense';
+  if (['income', 'receita', 'entrada', 'ganho', 'r'].includes(norm)) return 'income';
+  if (['transfer', 'transferencia', 'transf', 't'].includes(norm)) return 'transfer';
+  return null;
+}
+
+function parseTxStatus(raw: string): TransactionStatus {
+  const norm = normalizeStr(raw);
+  if (['pending', 'pendente', 'previsto', 'aberto'].includes(norm)) return 'pending';
+  return 'paid';
+}
+
+function downloadCsvTemplate(filename: string, content: string) {
+  const blob = new Blob(['\uFEFF' + content], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function addMonthsToDateStr(dateStr: string, monthsToAdd: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const targetMonthIndex = m - 1 + monthsToAdd;
+  const targetYear = y + Math.floor(targetMonthIndex / 12);
+  const targetMonth = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDayOfTargetMonth = new Date(targetYear, targetMonth + 1, 0).getDate();
+  const clampedDay = Math.min(d, lastDayOfTargetMonth);
+
+  const mm = String(targetMonth + 1).padStart(2, '0');
+  const dd = String(clampedDay).padStart(2, '0');
+  return `${targetYear}-${mm}-${dd}`;
+}
+
+export function TransactionsPage() {
+  const { user } = useAuth();
+  const today = new Date().toISOString().slice(0, 10);
+
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Formulário principal de lançamento
+  const [type, setType] = useState<TransactionType>('expense');
+  const [accountId, setAccountId] = useState('');
+  const [toAccountId, setToAccountId] = useState('');
+  const [categoryId, setCategoryId] = useState('');
+  const [parentTxId, setParentTxId] = useState('');
+  const [amount, setAmount] = useState('');
+  const [expectedReimbursement, setExpectedReimbursement] = useState('0');
+  const [installments, setInstallments] = useState('1');
+  const [transactionDate, setTransactionDate] = useState(today);
+  const [competenceDate, setCompetenceDate] = useState(today);
+  const [counterparty, setCounterparty] = useState('');
+  const [description, setDescription] = useState('');
+  const [status, setStatus] = useState<TransactionStatus>('paid');
+
+  // Importação CSV
+  const [txPreview, setTxPreview] = useState<ParsedTransactionRow[]>([]);
+  const [importing, setImporting] = useState(false);
+
+  const loadData = async () => {
+    if (!user) return;
+    setLoading(true);
+    setError(null);
+
+    const [accRes, catRes, txRes] = await Promise.all([
+      supabase.from('accounts').select('*').order('name', { ascending: true }),
+      supabase.from('categories').select('*').order('name', { ascending: true }),
+      supabase
+        .from('transactions')
+        .select('*')
+        .order('transaction_date', { ascending: false })
+        .order('created_at', { ascending: false }),
+    ]);
+
+    if (accRes.error || catRes.error || txRes.error) {
+      setError(
+        accRes.error?.message ||
+          catRes.error?.message ||
+          txRes.error?.message ||
+          'Erro ao carregar lançamentos.'
+      );
+    } else {
+      const accs = accRes.data ?? [];
+      const cats = catRes.data ?? [];
+      const txs = txRes.data ?? [];
+      setAccounts(accs);
+      setCategories(cats);
+      setTransactions(txs);
+
+      if (accs.length > 0 && !accountId) {
+        setAccountId(accs[0].id);
+        const second = accs.find((a) => a.id !== accs[0].id);
+        if (second) setToAccountId(second.id);
+      }
+      if (cats.length > 0 && !categoryId) {
+        const firstExp = cats.find((c) => c.type === 'expense') ?? cats[0];
+        setCategoryId(firstExp.id);
+      }
+      const reimbursableExpenses = txs.filter(
+        (t) => t.type === 'expense' && Number(t.expected_reimbursement) > 0
+      );
+      if (reimbursableExpenses.length > 0 && !parentTxId) {
+        setParentTxId(reimbursableExpenses[0].id);
+      }
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    loadData();
+  }, [user]);
+
+  useEffect(() => {
+    if (type === 'income' || type === 'expense') {
+      const matching = categories.filter((c) => c.is_active && c.type === type);
+      if (matching.length > 0 && !matching.some((c) => c.id === categoryId)) {
+        setCategoryId(matching[0].id);
+      }
+    }
+  }, [type, categories]);
+
+  const reimbursableParentList = transactions.filter(
+    (t) => t.type === 'expense' && Number(t.expected_reimbursement) > 0
+  );
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setError(null);
+    setFeedback(null);
+
+    const parsedAmount = Number(amount);
+    if (Number.isNaN(parsedAmount) || parsedAmount <= 0) {
+      setError('Informe um valor maior que zero.');
+      return;
+    }
+
+    if (!accountId) {
+      setError('Selecione uma conta de origem.');
+      return;
+    }
+
+    if (type === 'transfer') {
+      if (!toAccountId || toAccountId === accountId) {
+        setError('Selecione uma conta de destino diferente da origem.');
+        return;
+      }
+
+      const { error: txError } = await supabase.from('transactions').insert({
+        user_id: user.id,
+        type: 'transfer',
+        account_id: accountId,
+        to_account_id: toAccountId,
+        category_id: null,
+        amount: parsedAmount,
+        expected_reimbursement: 0,
+        transaction_date: transactionDate,
+        competence_date: competenceDate,
+        counterparty: counterparty.trim() || null,
+        description: description.trim() || null,
+        status,
+      });
+
+      if (txError) {
+        setError(txError.message);
+        return;
+      }
+    } else if (type === 'reimbursement') {
+      if (!parentTxId) {
+        setError('Selecione a despesa original que está sendo reembolsada.');
+        return;
+      }
+      const parentTx = transactions.find((t) => t.id === parentTxId);
+      if (!parentTx || !parentTx.category_id) {
+        setError('Despesa original inválida.');
+        return;
+      }
+
+      const { error: txError } = await supabase.from('transactions').insert({
+        user_id: user.id,
+        type: 'reimbursement',
+        account_id: accountId,
+        to_account_id: null,
+        category_id: parentTx.category_id,
+        parent_transaction_id: parentTx.id,
+        amount: parsedAmount,
+        expected_reimbursement: 0,
+        transaction_date: transactionDate,
+        competence_date: parentTx.competence_date,
+        counterparty: counterparty.trim() || null,
+        description:
+          description.trim() ||
+          `Reembolso: ${parentTx.counterparty || parentTx.description || 'Despesa'}`,
+        status,
+      });
+
+      if (txError) {
+        setError(txError.message);
+        return;
+      }
+    } else {
+      if (!categoryId) {
+        setError('Selecione uma categoria.');
+        return;
+      }
+
+      const totalInstallments =
+        type === 'expense' ? Math.max(1, Number(installments) || 1) : 1;
+      const groupId = totalInstallments > 1 ? crypto.randomUUID() : null;
+      const expectedReimb =
+        type === 'expense' ? Math.max(0, Number(expectedReimbursement) || 0) : 0;
+
+      const rows = Array.from({ length: totalInstallments }, (_, idx) => {
+        const num = idx + 1;
+        const suffix = totalInstallments > 1 ? ` (${num}/${totalInstallments})` : '';
+        return {
+          user_id: user.id,
+          type,
+          account_id: accountId,
+          to_account_id: null,
+          category_id: categoryId,
+          installment_group_id: groupId,
+          installment_number: totalInstallments > 1 ? num : null,
+          installment_total: totalInstallments > 1 ? totalInstallments : null,
+          amount: parsedAmount,
+          expected_reimbursement: num === 1 ? expectedReimb : 0,
+          transaction_date: addMonthsToDateStr(transactionDate, idx),
+          competence_date: addMonthsToDateStr(competenceDate, idx),
+          counterparty: counterparty.trim() || null,
+          description: (description.trim() || '') + suffix || null,
+          status,
+        };
+      });
+
+      const { error: txError } = await supabase.from('transactions').insert(rows);
+      if (txError) {
+        setError(txError.message);
+        return;
+      }
+    }
+
+    setAmount('');
+    setExpectedReimbursement('0');
+    setInstallments('1');
+    setCounterparty('');
+    setDescription('');
+    await loadData();
+  };
+
+  const handleTransactionFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    setFeedback(null);
+
+    const text = await file.text();
+    const lines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    if (lines.length === 0) {
+      setError('Arquivo de lançamentos vazio.');
+      return;
+    }
+
+    const delimiter = detectDelimiter(lines[0]);
+    const firstCols = splitCsvLine(lines[0], delimiter).map((c) => normalizeStr(c));
+    const hasHeader =
+      firstCols.includes('tipo') ||
+      firstCols.includes('conta') ||
+      firstCols.includes('valor');
+    const dataLines = hasHeader ? lines.slice(1) : lines;
+
+    const parsed: ParsedTransactionRow[] = dataLines.map((line, index) => {
+      const lineNumber = index + (hasHeader ? 2 : 1);
+      const cols = splitCsvLine(line, delimiter);
+
+      const parsedType = parseImportTxType(cols[0] || '');
+      const accNameRaw = cols[1] || '';
+      const toAccNameRaw = cols[2] || '';
+      const catNameRaw = cols[3] || '';
+      const valParsed = cols[4] ? parseNumberBR(cols[4]) : NaN;
+      const txDateParsed = cols[5] ? parseDateFlexible(cols[5]) : today;
+      const compDateParsed = cols[6]
+        ? parseDateFlexible(cols[6])
+        : txDateParsed ?? today;
+      const expReimbParsed = cols[7] ? parseNumberBR(cols[7]) : 0;
+      const rowCounterparty = cols[8] || null;
+      const rowDescription = cols[9] || null;
+      const rowStatus = parseTxStatus(cols[10] || 'paid');
+
+      const matchedAcc = accounts.find(
+        (a) => a.is_active && normalizeStr(a.name) === normalizeStr(accNameRaw)
+      );
+      const matchedToAcc = toAccNameRaw
+        ? accounts.find(
+            (a) => a.is_active && normalizeStr(a.name) === normalizeStr(toAccNameRaw)
+          )
+        : undefined;
+      const matchedCat =
+        parsedType && parsedType !== 'transfer'
+          ? categories.find(
+              (c) =>
+                c.is_active &&
+                c.type === parsedType &&
+                normalizeStr(c.name) === normalizeStr(catNameRaw)
+            )
+          : undefined;
+
+      let rowError: string | undefined;
+      if (!parsedType) {
+        rowError = 'Tipo inválido (despesa, receita ou transferencia)';
+      } else if (!matchedAcc) {
+        rowError = `Conta "${accNameRaw}" não encontrada`;
+      } else if (Number.isNaN(valParsed) || valParsed <= 0) {
+        rowError = 'Valor deve ser maior que zero';
+      } else if (!txDateParsed || !compDateParsed) {
+        rowError = 'Data inválida (use AAAA-MM-DD ou DD/MM/AAAA)';
+      } else if (parsedType === 'transfer') {
+        if (!matchedToAcc) {
+          rowError = `Conta destino "${toAccNameRaw}" não encontrada`;
+        } else if (matchedToAcc.id === matchedAcc.id) {
+          rowError = 'Conta destino igual à origem';
+        }
+      } else if (!matchedCat) {
+        rowError = `Categoria "${catNameRaw}" não encontrada`;
+      } else if (Number.isNaN(expReimbParsed) || expReimbParsed < 0) {
+        rowError = 'Reembolso previsto inválido';
+      }
+
+      return {
+        lineNumber,
+        type: parsedType ?? 'expense',
+        accountId: matchedAcc?.id ?? null,
+        accountName: accNameRaw,
+        toAccountId: matchedToAcc?.id ?? null,
+        toAccountName: toAccNameRaw,
+        categoryId: matchedCat?.id ?? null,
+        categoryName: catNameRaw,
+        amount: Number.isNaN(valParsed) ? 0 : valParsed,
+        transactionDate: txDateParsed ?? today,
+        competenceDate: compDateParsed ?? today,
+        expectedReimbursement: Number.isNaN(expReimbParsed) ? 0 : expReimbParsed,
+        counterparty: rowCounterparty,
+        description: rowDescription,
+        status: rowStatus,
+        error: rowError,
+      };
+    });
+
+    setTxPreview(parsed);
+    e.target.value = '';
+  };
+
+  const handleImportTransactions = async () => {
+    if (!user) return;
+    const validRows = txPreview.filter((r) => !r.error && r.accountId);
+    if (validRows.length === 0) return;
+
+    setImporting(true);
+    setError(null);
+
+    const payload = validRows.map((r) => ({
+      user_id: user.id,
+      type: r.type,
+      account_id: r.accountId!,
+      to_account_id: r.type === 'transfer' ? r.toAccountId : null,
+      category_id: r.type === 'transfer' ? null : r.categoryId,
+      amount: r.amount,
+      expected_reimbursement: r.type === 'expense' ? r.expectedReimbursement : 0,
+      transaction_date: r.transactionDate,
+      competence_date: r.competenceDate,
+      counterparty: r.counterparty,
+      description: r.description,
+      status: r.status,
+    }));
+
+    const { error: insErr } = await supabase.from('transactions').insert(payload);
+    setImporting(false);
+
+    if (insErr) {
+      setError(insErr.message);
+      return;
+    }
+
+    setTxPreview([]);
+    setFeedback(`${validRows.length} lançamento(s) importado(s) com sucesso.`);
+    await loadData();
+  };
+
+  const handleDelete = async (id: string) => {
+    const { error: delError } = await supabase.from('transactions').delete().eq('id', id);
+    if (delError) {
+      setError(delError.message);
+      return;
+    }
+    await loadData();
+  };
+
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const categoryMap = new Map(categories.map((c) => [c.id, c]));
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-2xl font-bold text-white">Lançamentos (Execução)</h2>
+        <p className="text-sm text-slate-400">
+          Registre receitas, despesas parceladas, transferências, reembolsos ou importe via CSV.
+        </p>
+      </div>
+
+      {error && (
+        <div className="bg-rose-950/60 border border-rose-800 text-rose-300 text-sm p-3 rounded-xl">
+          {error}
+        </div>
+      )}
+
+      {feedback && (
+        <div className="bg-emerald-950/60 border border-emerald-800 text-emerald-300 text-sm p-3 rounded-xl flex items-center gap-2">
+          <CheckCircle2 size={16} />
+          <span>{feedback}</span>
+        </div>
+      )}
+
+      {/* IMPORTAR LANÇAMENTOS VIA CSV */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-white font-semibold text-sm">Importar Lançamentos (CSV)</h3>
+            <p className="text-xs text-slate-400">
+              Colunas: <code>tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status</code>
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() =>
+                downloadCsvTemplate(
+                  'modelo_lancamentos.csv',
+                  `tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status\ndespesa;Conta Corrente;;Moradia;1200.00;${today};${today};0;;Aluguel;pago\ntransferencia;Conta Corrente;Cartão Nubank;;500.00;${today};${today};0;;Pagamento fatura;pago`
+                )
+              }
+              className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+            >
+              <Download size={14} />
+              <span>Baixar modelo</span>
+            </button>
+
+            <label className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-1.5 rounded-lg cursor-pointer">
+              <Upload size={14} />
+              <span>Selecionar CSV</span>
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={handleTransactionFile}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+
+        {txPreview.length > 0 && (
+          <div className="space-y-2 pt-1">
+            <div className="max-h-40 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800 text-xs">
+              {txPreview.map((row) => (
+                <div key={row.lineNumber} className="flex items-center justify-between px-3 py-1.5">
+                  <span className="text-slate-200">
+                    L{row.lineNumber}: [{row.type}] {row.accountName} • {formatBRL(row.amount)} ({row.transactionDate})
+                  </span>
+                  {row.error ? (
+                    <span className="text-rose-400">{row.error}</span>
+                  ) : (
+                    <span className="text-teal-300">Pronto</span>
+                  )}
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={importing || txPreview.every((r) => Boolean(r.error))}
+              onClick={handleImportTransactions}
+              className="bg-teal-400 text-slate-950 hover:bg-teal-300 disabled:opacity-40 text-white text-xs font-medium px-3.5 py-2 rounded-lg cursor-pointer"
+            >
+              {importing ? 'Importando...' : 'Confirmar Importação de Lançamentos'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* REEMBOLSOS PENDENTES */}
+      {reimbursableParentList.length > 0 && (
+        <div className="bg-slate-900 border border-amber-800/50 rounded-2xl p-4 space-y-2">
+          <div className="flex items-center gap-2 text-amber-300 text-sm font-semibold">
+            <HandCoins size={16} />
+            <span>Controle de Reembolsos / Rateios</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {reimbursableParentList.map((parent) => {
+              const summary = getReimbursementSummary(parent, transactions);
+              return (
+                <div
+                  key={parent.id}
+                  className="bg-slate-800/80 border border-slate-700/70 rounded-xl p-3 text-xs space-y-1"
+                >
+                  <p className="font-semibold text-white truncate">
+                    {parent.counterparty || parent.description || 'Despesa com rateio'} ({parent.competence_date})
+                  </p>
+                  <p className="text-slate-300">
+                    Previsto: <strong>{formatBRL(summary.expected)}</strong> • Recebido:{' '}
+                    <strong className="text-teal-300">{formatBRL(summary.received)}</strong>
+                  </p>
+                  <p className="text-amber-300">
+                    Falta receber: <strong>{formatBRL(summary.pending)}</strong>
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* FORMULÁRIO RÁPIDO */}
+      <form
+        onSubmit={handleSubmit}
+        className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Tipo de Lançamento</label>
+            <select
+              value={type}
+              onChange={(e) => setType(e.target.value as TransactionType)}
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="expense">Despesa</option>
+              <option value="income">Receita</option>
+              <option value="transfer">Transferência entre Contas</option>
+              <option value="reimbursement">Reembolso Vinculado</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">
+              {type === 'transfer' ? 'Conta de Origem' : 'Conta / Cartão'}
+            </label>
+            <select
+              value={accountId}
+              onChange={(e) => setAccountId(e.target.value)}
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            >
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {type === 'transfer' && (
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Conta de Destino</label>
+              <select
+                value={toAccountId}
+                onChange={(e) => setToAccountId(e.target.value)}
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {(type === 'expense' || type === 'income') && (
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Categoria</label>
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+              >
+                {categories
+                  .filter((c) => c.is_active && c.type === type)
+                  .map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
+
+          {type === 'reimbursement' && (
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Despesa Original</label>
+              <select
+                value={parentTxId}
+                onChange={(e) => setParentTxId(e.target.value)}
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+              >
+                {reimbursableParentList.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {(t.counterparty || t.description || 'Despesa') +
+                      ` (${formatBRL(Number(t.amount))})`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Valor (R$)</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              placeholder="50.00"
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Data (Caixa / Pagto)</label>
+            <input
+              type="date"
+              required
+              value={transactionDate}
+              onChange={(e) => setTransactionDate(e.target.value)}
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Competência (Orçamento)</label>
+            <input
+              type="date"
+              required
+              value={competenceDate}
+              onChange={(e) => setCompetenceDate(e.target.value)}
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          {type === 'expense' && (
+            <>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Parcelas (meses)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={installments}
+                  onChange={(e) => setInstallments(e.target.value)}
+                  className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Reembolso Previsto (R$)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={expectedReimbursement}
+                  onChange={(e) => setExpectedReimbursement(e.target.value)}
+                  className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+                />
+              </div>
+            </>
+          )}
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Status</label>
+            <select
+              value={status}
+              onChange={(e) => setStatus(e.target.value as TransactionStatus)}
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="paid">Efetivado / Pago</option>
+              <option value="pending">Pendente / Previsto</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Fornecedor / Pessoa (opcional)</label>
+            <input
+              type="text"
+              value={counterparty}
+              onChange={(e) => setCounterparty(e.target.value)}
+              placeholder="Opcional"
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Descrição (opcional)</label>
+            <input
+              type="text"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Ex.: Plano família, Fatura cartão"
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-2 bg-teal-400 text-slate-950 hover:bg-teal-300 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer"
+          >
+            <Plus size={16} />
+            <span>Salvar Lançamento</span>
+          </button>
+        </div>
+      </form>
+
+      {/* LISTA DE LANÇAMENTOS */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-x-auto">
+        {loading ? (
+          <p className="p-5 text-sm text-slate-400">Carregando...</p>
+        ) : transactions.length === 0 ? (
+          <p className="p-5 text-sm text-slate-400">Nenhum lançamento registrado ainda.</p>
+        ) : (
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-slate-800 text-xs text-slate-400">
+              <tr>
+                <th className="py-3 px-4">Data Caixa</th>
+                <th className="py-3 px-4">Competência</th>
+                <th className="py-3 px-4">Tipo / Categoria</th>
+                <th className="py-3 px-4">Conta</th>
+                <th className="py-3 px-4">Detalhes</th>
+                <th className="py-3 px-4 text-right">Valor</th>
+                <th className="py-3 px-4 text-right">Ação</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {transactions.map((tx) => {
+                const acc = accountMap.get(tx.account_id);
+                const toAcc = tx.to_account_id ? accountMap.get(tx.to_account_id) : null;
+                const cat = tx.category_id ? categoryMap.get(tx.category_id) : null;
+
+                const isPositive = tx.type === 'income' || tx.type === 'reimbursement';
+                const isTransfer = tx.type === 'transfer';
+
+                return (
+                  <tr key={tx.id}>
+                    <td className="py-3 px-4 text-slate-300">{tx.transaction_date}</td>
+                    <td className="py-3 px-4 text-slate-400">{tx.competence_date}</td>
+                    <td className="py-3 px-4">
+                      {isTransfer ? (
+                        <span className="inline-flex items-center gap-1 text-sky-400 font-medium">
+                          <ArrowRightLeft size={14} /> Transferência
+                        </span>
+                      ) : (
+                        <span className="text-white font-medium">
+                          {cat?.name ?? tx.type}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-slate-300">
+                      {isTransfer ? `${acc?.name ?? ''} → ${toAcc?.name ?? ''}` : acc?.name ?? '—'}
+                    </td>
+                    <td className="py-3 px-4 text-slate-400">
+                      {[tx.counterparty, tx.description].filter(Boolean).join(' • ') || '—'}
+                    </td>
+                    <td
+                      className={`py-3 px-4 text-right font-semibold ${
+                        isTransfer
+                          ? 'text-sky-400'
+                          : isPositive
+                          ? 'text-teal-300'
+                          : 'text-rose-400'
+                      }`}
+                    >
+                      {formatBRL(Number(tx.amount))}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <button
+                        onClick={() => handleDelete(tx.id)}
+                        className="p-1.5 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
+                        title="Excluir lançamento"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
