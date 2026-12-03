@@ -8,6 +8,9 @@ import {
   Upload,
   Download,
   Sparkles,
+  Pencil,
+  Check,
+  X,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
@@ -179,13 +182,22 @@ export function SettingsPage() {
   const [closingDay, setClosingDay] = useState('');
   const [dueDay, setDueDay] = useState('');
 
-  // Formulário de Categoria
+  // Formulário de Nova Categoria
   const [catName, setCatName] = useState('');
   const [catType, setCatType] = useState<CategoryType>('expense');
   const [catClass, setCatClass] = useState('');
   const [catPriority, setCatPriority] = useState<CategoryPriority | ''>('essential');
   const [catColor, setCatColor] = useState('#5eead4');
   const [seedingDefaults, setSeedingDefaults] = useState(false);
+
+  // Edição inline de Categoria
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editCatName, setEditCatName] = useState('');
+  const [editCatClass, setEditCatClass] = useState('');
+  const [editCatPriority, setEditCatPriority] = useState<CategoryPriority | ''>('');
+  const [editCatColor, setEditCatColor] = useState('#5eead4');
+  const [editCatActive, setEditCatActive] = useState(true);
+  const [savingCatEdit, setSavingCatEdit] = useState(false);
 
   // Prévia de importação CSV
   const [catPreview, setCatPreview] = useState<ParsedCategoryRow[]>([]);
@@ -320,6 +332,59 @@ export function SettingsPage() {
     setCatName('');
     setCatClass('');
     setFeedback('Categoria criada com sucesso.');
+    await loadData();
+  };
+
+  const startEditCategory = (cat: Category) => {
+    setError(null);
+    setFeedback(null);
+    setEditingCatId(cat.id);
+    setEditCatName(cat.name);
+    setEditCatClass(cat.class_name ?? '');
+    setEditCatPriority(cat.type === 'expense' ? (cat.priority ?? '') : '');
+    setEditCatColor(cat.color || '#5eead4');
+    setEditCatActive(cat.is_active);
+  };
+
+  const cancelEditCategory = () => {
+    setEditingCatId(null);
+  };
+
+  const handleSaveCategoryEdit = async (cat: Category) => {
+    if (!user) return;
+    const trimmedName = editCatName.trim();
+    if (!trimmedName) {
+      setError('O nome da categoria não pode ficar vazio.');
+      return;
+    }
+
+    setSavingCatEdit(true);
+    setError(null);
+    setFeedback(null);
+
+    const priorityToSave: CategoryPriority | null =
+      cat.type === 'expense' && editCatPriority ? editCatPriority : null;
+
+    const { error: updateError } = await supabase
+      .from('categories')
+      .update({
+        name: trimmedName,
+        class_name: editCatClass.trim() || null,
+        priority: priorityToSave,
+        color: editCatColor,
+        is_active: editCatActive,
+      })
+      .eq('id', cat.id);
+
+    setSavingCatEdit(false);
+
+    if (updateError) {
+      setError(updateError.message);
+      return;
+    }
+
+    setEditingCatId(null);
+    setFeedback(`Categoria "${trimmedName}" atualizada com sucesso.`);
     await loadData();
   };
 
@@ -526,7 +591,7 @@ export function SettingsPage() {
       <div>
         <h2 className="text-2xl font-bold text-white">Contas e Categorias</h2>
         <p className="text-sm text-slate-400">
-          Cadastre contas, cartões e categorias personalizadas, carregue padrões iniciais ou importe via CSV.
+          Cadastre e edite contas, cartões e categorias personalizadas, carregue padrões iniciais ou importe via CSV.
         </p>
       </div>
 
@@ -939,39 +1004,159 @@ export function SettingsPage() {
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[420px] overflow-y-auto pr-1">
-              {categories.map((cat) => (
-                <div
-                  key={cat.id}
-                  className="flex items-center justify-between gap-2 bg-slate-800/70 border border-slate-700/60 rounded-xl px-3 py-2.5"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="w-3 h-3 rounded-full inline-block shrink-0"
-                        style={{ backgroundColor: cat.color }}
-                      />
-                      <span className="text-sm text-white truncate">{cat.name}</span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 pl-5 truncate">
-                      {cat.class_name || 'Sem classe'}
-                      {cat.type === 'expense' && cat.priority
-                        ? ` • ${PRIORITY_LABELS[cat.priority]}`
-                        : ''}
-                    </p>
-                  </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[460px] overflow-y-auto pr-1">
+              {categories.map((cat) => {
+                const isEditing = editingCatId === cat.id;
 
-                  <span
-                    className={`text-xs px-2 py-0.5 rounded shrink-0 ${
-                      cat.type === 'income'
-                        ? 'bg-teal-950 text-teal-300'
-                        : 'bg-rose-950 text-rose-300'
+                if (isEditing) {
+                  return (
+                    <div
+                      key={cat.id}
+                      className="sm:col-span-2 bg-slate-800 border border-teal-400/70 rounded-xl p-3.5 space-y-3"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-teal-300">
+                          Editando categoria ({cat.type === 'income' ? 'Receita' : 'Despesa'})
+                        </span>
+                        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editCatActive}
+                            onChange={(e) => setEditCatActive(e.target.checked)}
+                            className="rounded border-slate-600 bg-slate-900 text-teal-400"
+                          />
+                          <span>Ativa</span>
+                        </label>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Nome</label>
+                          <input
+                            type="text"
+                            value={editCatName}
+                            onChange={(e) => setEditCatName(e.target.value)}
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Classe</label>
+                          <input
+                            type="text"
+                            value={editCatClass}
+                            onChange={(e) => setEditCatClass(e.target.value)}
+                            placeholder="Ex.: Moradia, Lazer"
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-end justify-between gap-2.5">
+                        {cat.type === 'expense' && (
+                          <div className="flex-1 min-w-[140px]">
+                            <label className="block text-[11px] text-slate-400 mb-1">
+                              Prioridade
+                            </label>
+                            <select
+                              value={editCatPriority}
+                              onChange={(e) =>
+                                setEditCatPriority(e.target.value as CategoryPriority | '')
+                              }
+                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                            >
+                              <option value="">Sem prioridade</option>
+                              <option value="critical">Crítica</option>
+                              <option value="essential">Essencial</option>
+                              <option value="important">Importante</option>
+                              <option value="adjustable">Ajustável</option>
+                              <option value="superfluous">Supérflua</option>
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-2">
+                          <label className="text-[11px] text-slate-400">Cor:</label>
+                          <input
+                            type="color"
+                            value={editCatColor}
+                            onChange={(e) => setEditCatColor(e.target.value)}
+                            className="h-8 w-12 rounded bg-slate-900 border border-slate-700 cursor-pointer"
+                          />
+                        </div>
+
+                        <div className="flex items-center gap-1.5 ml-auto">
+                          <button
+                            type="button"
+                            disabled={savingCatEdit}
+                            onClick={() => handleSaveCategoryEdit(cat)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-teal-400 hover:bg-teal-300 disabled:opacity-50 px-2.5 py-1.5 text-xs font-semibold text-slate-950 cursor-pointer"
+                          >
+                            <Check size={13} />
+                            <span>{savingCatEdit ? 'Salvando...' : 'Salvar'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingCatEdit}
+                            onClick={cancelEditCategory}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-700 hover:bg-slate-600 px-2.5 py-1.5 text-xs text-slate-200 cursor-pointer"
+                          >
+                            <X size={13} />
+                            <span>Cancelar</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={cat.id}
+                    className={`flex items-center justify-between gap-2 bg-slate-800/70 border border-slate-700/60 rounded-xl px-3 py-2.5 ${
+                      !cat.is_active ? 'opacity-55' : ''
                     }`}
                   >
-                    {cat.type === 'income' ? 'Receita' : 'Despesa'}
-                  </span>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="w-3 h-3 rounded-full inline-block shrink-0"
+                          style={{ backgroundColor: cat.color }}
+                        />
+                        <span className="text-sm text-white truncate">{cat.name}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 pl-5 truncate">
+                        {cat.class_name || 'Sem classe'}
+                        {cat.type === 'expense' && cat.priority
+                          ? ` • ${PRIORITY_LABELS[cat.priority]}`
+                          : ''}
+                        {!cat.is_active ? ' • Inativa' : ''}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`text-xs px-2 py-0.5 rounded ${
+                          cat.type === 'income'
+                            ? 'bg-teal-950 text-teal-300'
+                            : 'bg-rose-950 text-rose-300'
+                        }`}
+                      >
+                        {cat.type === 'income' ? 'Receita' : 'Despesa'}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => startEditCategory(cat)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-700/80 transition cursor-pointer"
+                        title="Editar categoria"
+                      >
+                        <Pencil size={13} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Plus,
   ArrowRightLeft,
@@ -7,6 +7,9 @@ import {
   Download,
   Upload,
   CheckCircle2,
+  Pencil,
+  Check,
+  X,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
@@ -163,6 +166,26 @@ export function TransactionsPage() {
   const [description, setDescription] = useState('');
   const [status, setStatus] = useState<TransactionStatus>('paid');
 
+  // Edição inline de lançamento
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editType, setEditType] = useState<TransactionType>('expense');
+  const [editAccountId, setEditAccountId] = useState('');
+  const [editToAccountId, setEditToAccountId] = useState('');
+  const [editCategoryId, setEditCategoryId] = useState('');
+  const [editParentTxId, setEditParentTxId] = useState('');
+  const [editAmountInput, setEditAmountInput] = useState('');
+  const [editExpectedReimbInput, setEditExpectedReimbInput] = useState('0');
+  const [editTransactionDate, setEditTransactionDate] = useState(today);
+  const [editCompetenceDate, setEditCompetenceDate] = useState(today);
+  const [editCounterparty, setEditCounterparty] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editStatus, setEditStatus] = useState<TransactionStatus>('paid');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Confirmação de exclusão inline
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
   // Importação CSV
   const [txPreview, setTxPreview] = useState<ParsedTransactionRow[]>([]);
   const [importing, setImporting] = useState(false);
@@ -233,7 +256,7 @@ export function TransactionsPage() {
     (t) => t.type === 'expense' && Number(t.expected_reimbursement) > 0
   );
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) return;
     setError(null);
@@ -354,10 +377,212 @@ export function TransactionsPage() {
     setInstallments('1');
     setCounterparty('');
     setDescription('');
+    setFeedback('Lançamento registrado com sucesso.');
     await loadData();
   };
 
-  const handleTransactionFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const startEditTransaction = (tx: Transaction) => {
+    setConfirmDeleteId(null);
+    setError(null);
+    setFeedback(null);
+    setEditingId(tx.id);
+    setEditType(tx.type);
+    setEditAccountId(tx.account_id);
+
+    const fallbackToAcc =
+      tx.to_account_id ||
+      accounts.find((a) => a.id !== tx.account_id)?.id ||
+      '';
+    setEditToAccountId(fallbackToAcc);
+
+    if (tx.type === 'income' || tx.type === 'expense') {
+      const matchingCats = categories.filter((c) => c.is_active && c.type === tx.type);
+      setEditCategoryId(
+        tx.category_id && matchingCats.some((c) => c.id === tx.category_id)
+          ? tx.category_id
+          : matchingCats[0]?.id ?? ''
+      );
+    } else {
+      setEditCategoryId(tx.category_id ?? '');
+    }
+
+    const fallbackParent =
+      tx.parent_transaction_id ||
+      reimbursableParentList.find((p) => p.id !== tx.id)?.id ||
+      '';
+    setEditParentTxId(fallbackParent);
+
+    setEditAmountInput(String(tx.amount));
+    setEditExpectedReimbInput(String(tx.expected_reimbursement ?? 0));
+    setEditTransactionDate(tx.transaction_date);
+    setEditCompetenceDate(tx.competence_date);
+    setEditCounterparty(tx.counterparty ?? '');
+    setEditDescription(tx.description ?? '');
+    setEditStatus(tx.status);
+  };
+
+  const handleEditTypeChange = (nextType: TransactionType) => {
+    setEditType(nextType);
+    if (nextType === 'income' || nextType === 'expense') {
+      const matching = categories.filter((c) => c.is_active && c.type === nextType);
+      if (!matching.some((c) => c.id === editCategoryId)) {
+        setEditCategoryId(matching[0]?.id ?? '');
+      }
+    } else if (nextType === 'transfer') {
+      if (!editToAccountId || editToAccountId === editAccountId) {
+        const second = accounts.find((a) => a.id !== editAccountId);
+        setEditToAccountId(second?.id ?? '');
+      }
+    } else if (nextType === 'reimbursement') {
+      if (!editParentTxId) {
+        const firstParent = reimbursableParentList.find((p) => p.id !== editingId);
+        setEditParentTxId(firstParent?.id ?? '');
+      }
+    }
+  };
+
+  const saveTransactionEdit = async (id: string) => {
+    const parsedAmount = parseNumberBR(editAmountInput);
+    if (Number.isNaN(parsedAmount) || parsedAmount <= 0) {
+      setError('Informe um valor maior que zero.');
+      return;
+    }
+
+    if (!editAccountId) {
+      setError('Selecione uma conta.');
+      return;
+    }
+
+    if (!editTransactionDate || !editCompetenceDate) {
+      setError('Informe as datas de caixa e competência.');
+      return;
+    }
+
+    let updatePayload: Record<string, unknown>;
+
+    if (editType === 'transfer') {
+      if (!editToAccountId || editToAccountId === editAccountId) {
+        setError('Selecione uma conta de destino diferente da origem.');
+        return;
+      }
+
+      updatePayload = {
+        type: 'transfer',
+        account_id: editAccountId,
+        to_account_id: editToAccountId,
+        category_id: null,
+        parent_transaction_id: null,
+        amount: parsedAmount,
+        expected_reimbursement: 0,
+        transaction_date: editTransactionDate,
+        competence_date: editCompetenceDate,
+        counterparty: editCounterparty.trim() || null,
+        description: editDescription.trim() || null,
+        status: editStatus,
+      };
+    } else if (editType === 'reimbursement') {
+      if (!editParentTxId || editParentTxId === id) {
+        setError('Selecione uma despesa original válida para o reembolso.');
+        return;
+      }
+      const parentTx = transactions.find((t) => t.id === editParentTxId);
+      if (!parentTx || !parentTx.category_id) {
+        setError('Despesa original inválida.');
+        return;
+      }
+
+      updatePayload = {
+        type: 'reimbursement',
+        account_id: editAccountId,
+        to_account_id: null,
+        category_id: parentTx.category_id,
+        parent_transaction_id: parentTx.id,
+        amount: parsedAmount,
+        expected_reimbursement: 0,
+        transaction_date: editTransactionDate,
+        competence_date: editCompetenceDate,
+        counterparty: editCounterparty.trim() || null,
+        description: editDescription.trim() || null,
+        status: editStatus,
+      };
+    } else {
+      if (!editCategoryId) {
+        setError('Selecione uma categoria.');
+        return;
+      }
+
+      const parsedExpectedReimb =
+        editType === 'expense' ? parseNumberBR(editExpectedReimbInput || '0') : 0;
+
+      if (Number.isNaN(parsedExpectedReimb) || parsedExpectedReimb < 0) {
+        setError('Valor de reembolso previsto inválido.');
+        return;
+      }
+
+      updatePayload = {
+        type: editType,
+        account_id: editAccountId,
+        to_account_id: null,
+        category_id: editCategoryId,
+        parent_transaction_id: null,
+        amount: parsedAmount,
+        expected_reimbursement: editType === 'expense' ? parsedExpectedReimb : 0,
+        transaction_date: editTransactionDate,
+        competence_date: editCompetenceDate,
+        counterparty: editCounterparty.trim() || null,
+        description: editDescription.trim() || null,
+        status: editStatus,
+      };
+    }
+
+    setSavingEdit(true);
+    setError(null);
+    setFeedback(null);
+
+    const { error: updError } = await supabase
+      .from('transactions')
+      .update(updatePayload)
+      .eq('id', id);
+
+    setSavingEdit(false);
+
+    if (updError) {
+      setError(updError.message);
+      return;
+    }
+
+    setEditingId(null);
+    setFeedback('Lançamento atualizado com sucesso.');
+    await loadData();
+  };
+
+  const requestDelete = (id: string) => {
+    setEditingId(null);
+    setError(null);
+    setFeedback(null);
+    setConfirmDeleteId(id);
+  };
+
+  const handleDelete = async (id: string) => {
+    setDeletingId(id);
+    setError(null);
+    setFeedback(null);
+
+    const { error: delError } = await supabase.from('transactions').delete().eq('id', id);
+
+    setDeletingId(null);
+    setConfirmDeleteId(null);
+
+    if (delError) {
+      setError(delError.message);
+      return;
+    }
+
+    setFeedback('Lançamento excluído com sucesso.');
+    await loadData();
+  };
+
+  const handleTransactionFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setError(null);
@@ -499,15 +724,6 @@ export function TransactionsPage() {
     await loadData();
   };
 
-  const handleDelete = async (id: string) => {
-    const { error: delError } = await supabase.from('transactions').delete().eq('id', id);
-    if (delError) {
-      setError(delError.message);
-      return;
-    }
-    await loadData();
-  };
-
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const categoryMap = new Map(categories.map((c) => [c.id, c]));
 
@@ -516,7 +732,7 @@ export function TransactionsPage() {
       <div>
         <h2 className="text-2xl font-bold text-white">Lançamentos (Execução)</h2>
         <p className="text-sm text-slate-400">
-          Registre receitas, despesas parceladas, transferências, reembolsos ou importe via CSV.
+          Registre, edite e exclua receitas, despesas parceladas, transferências, reembolsos ou importe via CSV.
         </p>
       </div>
 
@@ -527,7 +743,7 @@ export function TransactionsPage() {
       )}
 
       {feedback && (
-        <div className="bg-emerald-950/60 border border-emerald-800 text-emerald-300 text-sm p-3 rounded-xl flex items-center gap-2">
+        <div className="bg-teal-950/60 border border-teal-800 text-teal-300 text-sm p-3 rounded-xl flex items-center gap-2">
           <CheckCircle2 size={16} />
           <span>{feedback}</span>
         </div>
@@ -548,7 +764,7 @@ export function TransactionsPage() {
               onClick={() =>
                 downloadCsvTemplate(
                   'modelo_lancamentos.csv',
-                  `tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status\ndespesa;Conta Corrente;;Moradia;1200.00;${today};${today};0;;Aluguel;pago\ntransferencia;Conta Corrente;Cartão Nubank;;500.00;${today};${today};0;;Pagamento fatura;pago`
+                  `tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status\ndespesa;Conta Corrente;;Aluguel / Financiamento;1200.00;${today};${today};0;;Aluguel;pago\ntransferencia;Conta Corrente;Cartão Nubank;;500.00;${today};${today};0;;Pagamento fatura;pago`
                 )
               }
               className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
@@ -590,7 +806,7 @@ export function TransactionsPage() {
               type="button"
               disabled={importing || txPreview.every((r) => Boolean(r.error))}
               onClick={handleImportTransactions}
-              className="bg-teal-400 text-slate-950 hover:bg-teal-300 disabled:opacity-40 text-white text-xs font-medium px-3.5 py-2 rounded-lg cursor-pointer"
+              className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
             >
               {importing ? 'Importando...' : 'Confirmar Importação de Lançamentos'}
             </button>
@@ -825,7 +1041,7 @@ export function TransactionsPage() {
 
           <button
             type="submit"
-            className="inline-flex items-center justify-center gap-2 bg-teal-400 text-slate-950 hover:bg-teal-300 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 bg-teal-400 hover:bg-teal-300 text-slate-950 text-sm font-semibold px-4 py-2 rounded-lg cursor-pointer"
           >
             <Plus size={16} />
             <span>Salvar Lançamento</span>
@@ -849,7 +1065,7 @@ export function TransactionsPage() {
                 <th className="py-3 px-4">Conta</th>
                 <th className="py-3 px-4">Detalhes</th>
                 <th className="py-3 px-4 text-right">Valor</th>
-                <th className="py-3 px-4 text-right">Ação</th>
+                <th className="py-3 px-4 text-right">Ações</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
@@ -860,9 +1076,199 @@ export function TransactionsPage() {
 
                 const isPositive = tx.type === 'income' || tx.type === 'reimbursement';
                 const isTransfer = tx.type === 'transfer';
+                const isEditing = editingId === tx.id;
+                const isConfirmingDelete = confirmDeleteId === tx.id;
+                const isDeleting = deletingId === tx.id;
+
+                if (isEditing) {
+                  const editMatchingCats = categories.filter(
+                    (c) => c.is_active && c.type === editType
+                  );
+                  const editAvailableParents = reimbursableParentList.filter(
+                    (p) => p.id !== tx.id
+                  );
+
+                  return (
+                    <tr
+                      key={tx.id}
+                      className="bg-slate-800/60 border-l-2 border-l-teal-400"
+                    >
+                      <td className="py-3 px-4 align-top">
+                        <input
+                          type="date"
+                          value={editTransactionDate}
+                          onChange={(e) => setEditTransactionDate(e.target.value)}
+                          className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                        />
+                      </td>
+
+                      <td className="py-3 px-4 align-top">
+                        <input
+                          type="date"
+                          value={editCompetenceDate}
+                          onChange={(e) => setEditCompetenceDate(e.target.value)}
+                          className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                        />
+                      </td>
+
+                      <td className="py-3 px-4 align-top space-y-1.5 min-w-[175px]">
+                        <select
+                          value={editType}
+                          onChange={(e) =>
+                            handleEditTypeChange(e.target.value as TransactionType)
+                          }
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                        >
+                          <option value="expense">Despesa</option>
+                          <option value="income">Receita</option>
+                          <option value="transfer">Transferência</option>
+                          <option value="reimbursement">Reembolso Vinculado</option>
+                        </select>
+
+                        {(editType === 'expense' || editType === 'income') && (
+                          <select
+                            value={editCategoryId}
+                            onChange={(e) => setEditCategoryId(e.target.value)}
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          >
+                            {editMatchingCats.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {editType === 'reimbursement' && (
+                          <select
+                            value={editParentTxId}
+                            onChange={(e) => setEditParentTxId(e.target.value)}
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          >
+                            {editAvailableParents.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {(p.counterparty || p.description || 'Despesa') +
+                                  ` (${formatBRL(Number(p.amount))})`}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-4 align-top space-y-1.5 min-w-[160px]">
+                        <select
+                          value={editAccountId}
+                          onChange={(e) => setEditAccountId(e.target.value)}
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                        >
+                          {accounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        {editType === 'transfer' && (
+                          <select
+                            value={editToAccountId}
+                            onChange={(e) => setEditToAccountId(e.target.value)}
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          >
+                            {accounts
+                              .filter((a) => a.id !== editAccountId)
+                              .map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  → {a.name}
+                                </option>
+                              ))}
+                          </select>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-4 align-top space-y-1.5 min-w-[190px]">
+                        <input
+                          type="text"
+                          value={editCounterparty}
+                          onChange={(e) => setEditCounterparty(e.target.value)}
+                          placeholder="Fornecedor / pessoa"
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                        />
+                        <input
+                          type="text"
+                          value={editDescription}
+                          onChange={(e) => setEditDescription(e.target.value)}
+                          placeholder="Descrição"
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
+                        />
+                        {editType === 'expense' && (
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-slate-400 shrink-0">
+                              Reemb. prev.:
+                            </span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={editExpectedReimbInput}
+                              onChange={(e) => setEditExpectedReimbInput(e.target.value)}
+                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-right text-xs text-white"
+                            />
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-4 align-top space-y-1.5 text-right min-w-[130px]">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={editAmountInput}
+                          onChange={(e) => setEditAmountInput(e.target.value)}
+                          className="w-28 rounded-lg bg-slate-900 border border-teal-400 px-2 py-1.5 text-right text-xs text-white"
+                        />
+                        <select
+                          value={editStatus}
+                          onChange={(e) =>
+                            setEditStatus(e.target.value as TransactionStatus)
+                          }
+                          className="w-28 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-200"
+                        >
+                          <option value="paid">Pago</option>
+                          <option value="pending">Pendente</option>
+                        </select>
+                      </td>
+
+                      <td className="py-3 px-4 align-top text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={savingEdit}
+                            onClick={() => saveTransactionEdit(tx.id)}
+                            className="p-1.5 rounded bg-teal-400 text-slate-950 hover:bg-teal-300 disabled:opacity-50 cursor-pointer"
+                            title="Salvar alterações"
+                          >
+                            <Check size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingEdit}
+                            onClick={() => setEditingId(null)}
+                            className="p-1.5 rounded bg-slate-700 text-slate-200 hover:bg-slate-600 cursor-pointer"
+                            title="Cancelar edição"
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                }
 
                 return (
-                  <tr key={tx.id}>
+                  <tr
+                    key={tx.id}
+                    className={isConfirmingDelete ? 'bg-rose-950/20' : undefined}
+                  >
                     <td className="py-3 px-4 text-slate-300">{tx.transaction_date}</td>
                     <td className="py-3 px-4 text-slate-400">{tx.competence_date}</td>
                     <td className="py-3 px-4">
@@ -871,9 +1277,21 @@ export function TransactionsPage() {
                           <ArrowRightLeft size={14} /> Transferência
                         </span>
                       ) : (
-                        <span className="text-white font-medium">
-                          {cat?.name ?? tx.type}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-white font-medium">
+                            {cat?.name ?? tx.type}
+                          </span>
+                          {tx.type === 'reimbursement' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60">
+                              Reembolso
+                            </span>
+                          )}
+                          {tx.status === 'pending' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                              Pendente
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="py-3 px-4 text-slate-300">
@@ -894,13 +1312,50 @@ export function TransactionsPage() {
                       {formatBRL(Number(tx.amount))}
                     </td>
                     <td className="py-3 px-4 text-right">
-                      <button
-                        onClick={() => handleDelete(tx.id)}
-                        className="p-1.5 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
-                        title="Excluir lançamento"
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      {isConfirmingDelete ? (
+                        <div className="inline-flex items-center gap-2">
+                          <span className="text-xs text-rose-300 font-medium">
+                            Confirmar exclusão?
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => handleDelete(tx.id)}
+                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            {isDeleting ? 'Excluindo...' : 'Sim, excluir'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => startEditTransaction(tx)}
+                            className="inline-flex items-center gap-1 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+                            title="Editar lançamento"
+                          >
+                            <Pencil size={13} />
+                            <span>Editar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => requestDelete(tx.id)}
+                            className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-rose-400 cursor-pointer"
+                            title="Excluir lançamento"
+                          >
+                            <Trash2 size={13} />
+                            <span>Excluir</span>
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
