@@ -5,7 +5,9 @@ import {
   ArrowLeftRight,
   BarChart3,
   TrendingUp,
-  Settings,
+  Landmark,
+  HandCoins,
+  Tags,
   UserCircle,
   LogOut,
 } from 'lucide-react';
@@ -15,8 +17,10 @@ export type PageKey =
   | 'dashboard'
   | 'budgets'
   | 'transactions'
+  | 'reimbursements'
   | 'comparison'
   | 'cashflow'
+  | 'accounts'
   | 'settings'
   | 'profile';
 
@@ -30,9 +34,11 @@ const navItems: { key: PageKey; label: string; icon: ReactNode }[] = [
   { key: 'dashboard', label: 'Visão Geral', icon: <LayoutDashboard size={18} /> },
   { key: 'budgets', label: 'Orçamento', icon: <WalletCards size={18} /> },
   { key: 'transactions', label: 'Lançamentos', icon: <ArrowLeftRight size={18} /> },
+  { key: 'reimbursements', label: 'Rateios', icon: <HandCoins size={18} /> },
   { key: 'comparison', label: 'Comparativo', icon: <BarChart3 size={18} /> },
   { key: 'cashflow', label: 'Fluxo de Caixa', icon: <TrendingUp size={18} /> },
-  { key: 'settings', label: 'Contas e Categorias', icon: <Settings size={18} /> },
+  { key: 'accounts', label: 'Contas e Cartões', icon: <Landmark size={18} /> },
+  { key: 'settings', label: 'Categorias', icon: <Tags size={18} /> },
   { key: 'profile', label: 'Meu Perfil', icon: <UserCircle size={18} /> },
 ];
 

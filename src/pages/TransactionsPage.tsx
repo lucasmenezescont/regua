@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Plus,
   ArrowRightLeft,
@@ -10,6 +10,9 @@ import {
   Pencil,
   Check,
   X,
+  Search,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
@@ -21,6 +24,13 @@ import type {
   TransactionType,
 } from '../types/database';
 import { formatBRL, getReimbursementSummary } from '../lib/financeEngine';
+
+const INITIAL_VISIBLE_COUNT = 25;
+const LOAD_MORE_STEP = 25;
+
+interface TransactionsPageProps {
+  onOpenReimbursements?: () => void;
+}
 
 interface ParsedTransactionRow {
   lineNumber: number;
@@ -47,6 +57,41 @@ function normalizeStr(val: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
+}
+
+function matchesSearchQuery(tx: Transaction, rawQuery: string): boolean {
+  const q = normalizeStr(rawQuery);
+  if (!q) return true;
+
+  const textMatch =
+    normalizeStr(tx.counterparty ?? '').includes(q) ||
+    normalizeStr(tx.description ?? '').includes(q);
+
+  if (textMatch) return true;
+
+  const numVal = Number(tx.amount);
+  const rawNumQuery = q.replace(/r\$/g, '').replace(/\s+/g, '');
+  const normalizedDecimalQuery = rawNumQuery.replace(/\./g, '').replace(',', '.');
+
+  if (!Number.isNaN(numVal)) {
+    const ptBrPlain = numVal.toFixed(2).replace('.', ',');
+    const ptBrFormatted = numVal.toLocaleString('pt-BR', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    const dotPlain = numVal.toFixed(2);
+
+    if (
+      ptBrPlain.includes(rawNumQuery) ||
+      ptBrFormatted.includes(rawNumQuery) ||
+      dotPlain.includes(normalizedDecimalQuery) ||
+      String(numVal).includes(normalizedDecimalQuery)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function detectDelimiter(headerLine: string): string {
@@ -140,7 +185,7 @@ function addMonthsToDateStr(dateStr: string, monthsToAdd: number): string {
   return `${targetYear}-${mm}-${dd}`;
 }
 
-export function TransactionsPage() {
+export function TransactionsPage({ onOpenReimbursements }: TransactionsPageProps = {}) {
   const { user } = useAuth();
   const today = new Date().toISOString().slice(0, 10);
 
@@ -151,6 +196,13 @@ export function TransactionsPage() {
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  // Busca e paginação incremental ("Mostrar mais")
+  const [searchQuery, setSearchQuery] = useState('');
+  const [visibleCount, setVisibleCount] = useState<number>(INITIAL_VISIBLE_COUNT);
+
+  // Painel expansível de importação CSV
+  const [importOpen, setImportOpen] = useState(false);
+
   // Formulário principal de lançamento
   const [type, setType] = useState<TransactionType>('expense');
   const [accountId, setAccountId] = useState('');
@@ -159,6 +211,7 @@ export function TransactionsPage() {
   const [parentTxId, setParentTxId] = useState('');
   const [amount, setAmount] = useState('');
   const [expectedReimbursement, setExpectedReimbursement] = useState('0');
+  const [debtorsInput, setDebtorsInput] = useState('');
   const [installments, setInstallments] = useState('1');
   const [transactionDate, setTransactionDate] = useState(today);
   const [competenceDate, setCompetenceDate] = useState(today);
@@ -252,8 +305,26 @@ export function TransactionsPage() {
     }
   }, [type, categories]);
 
-  const reimbursableParentList = transactions.filter(
-    (t) => t.type === 'expense' && Number(t.expected_reimbursement) > 0
+  const reimbursableParentList = useMemo(
+    () =>
+      transactions.filter(
+        (t) => t.type === 'expense' && Number(t.expected_reimbursement) > 0
+      ),
+    [transactions]
+  );
+
+  const pendingReimbursements = useMemo(() => {
+    return reimbursableParentList
+      .map((parent) => ({
+        parent,
+        summary: getReimbursementSummary(parent, transactions),
+      }))
+      .filter(({ summary }) => summary.pending > 0.005);
+  }, [reimbursableParentList, transactions]);
+
+  const totalPendingReimbursement = useMemo(
+    () => pendingReimbursements.reduce((sum, item) => sum + item.summary.pending, 0),
+    [pendingReimbursements]
   );
 
   const handleSubmit = async (e: FormEvent) => {
@@ -343,9 +414,21 @@ export function TransactionsPage() {
       const expectedReimb =
         type === 'expense' ? Math.max(0, Number(expectedReimbursement) || 0) : 0;
 
+      const parsedDebtors =
+        type === 'expense' && expectedReimb > 0 && debtorsInput.trim()
+          ? debtorsInput
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const debtorsTag =
+        parsedDebtors.length > 0 ? ` [Rateio: ${parsedDebtors.join(', ')}]` : '';
+
       const rows = Array.from({ length: totalInstallments }, (_, idx) => {
         const num = idx + 1;
         const suffix = totalInstallments > 1 ? ` (${num}/${totalInstallments})` : '';
+        const baseDesc =
+          (description.trim() || '') + suffix + (num === 1 ? debtorsTag : '');
         return {
           user_id: user.id,
           type,
@@ -360,7 +443,7 @@ export function TransactionsPage() {
           transaction_date: addMonthsToDateStr(transactionDate, idx),
           competence_date: addMonthsToDateStr(competenceDate, idx),
           counterparty: counterparty.trim() || null,
-          description: (description.trim() || '') + suffix || null,
+          description: baseDesc.trim() || null,
           status,
         };
       });
@@ -374,6 +457,7 @@ export function TransactionsPage() {
 
     setAmount('');
     setExpectedReimbursement('0');
+    setDebtorsInput('');
     setInstallments('1');
     setCounterparty('');
     setDescription('');
@@ -720,20 +804,47 @@ export function TransactionsPage() {
     }
 
     setTxPreview([]);
+    setImportOpen(false);
     setFeedback(`${validRows.length} lançamento(s) importado(s) com sucesso.`);
     await loadData();
   };
+
+  const hasActiveSearch = searchQuery.trim().length > 0;
+
+  const matchingTransactions = useMemo(() => {
+    if (!hasActiveSearch) return transactions;
+    return transactions.filter((tx) => matchesSearchQuery(tx, searchQuery));
+  }, [transactions, searchQuery, hasActiveSearch]);
+
+  const displayedTransactions = useMemo(() => {
+    if (hasActiveSearch) return matchingTransactions;
+    return matchingTransactions.slice(0, visibleCount);
+  }, [matchingTransactions, hasActiveSearch, visibleCount]);
+
+  const remainingCount = Math.max(0, matchingTransactions.length - displayedTransactions.length);
 
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const categoryMap = new Map(categories.map((c) => [c.id, c]));
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-bold text-white">Lançamentos (Execução)</h2>
-        <p className="text-sm text-slate-400">
-          Registre, edite e exclua receitas, despesas parceladas, transferências, reembolsos ou importe via CSV.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-bold text-white">Lançamentos (Execução)</h2>
+          <p className="text-sm text-slate-400">
+            Registre, edite e exclua receitas, despesas parceladas, transferências, reembolsos ou importe via CSV.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setImportOpen((prev) => !prev)}
+          className="inline-flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 transition cursor-pointer"
+        >
+          <Upload size={14} className="text-teal-300" />
+          <span>Importar CSV</span>
+          {importOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
       </div>
 
       {error && (
@@ -749,100 +860,106 @@ export function TransactionsPage() {
         </div>
       )}
 
-      {/* IMPORTAR LANÇAMENTOS VIA CSV */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-white font-semibold text-sm">Importar Lançamentos (CSV)</h3>
-            <p className="text-xs text-slate-400">
-              Colunas: <code>tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status</code>
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() =>
-                downloadCsvTemplate(
-                  'modelo_lancamentos.csv',
-                  `tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status\ndespesa;Conta Corrente;;Aluguel / Financiamento;1200.00;${today};${today};0;;Aluguel;pago\ntransferencia;Conta Corrente;Cartão Nubank;;500.00;${today};${today};0;;Pagamento fatura;pago`
-                )
-              }
-              className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
-            >
-              <Download size={14} />
-              <span>Baixar modelo</span>
-            </button>
-
-            <label className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-1.5 rounded-lg cursor-pointer">
-              <Upload size={14} />
-              <span>Selecionar CSV</span>
-              <input
-                type="file"
-                accept=".csv,text/csv"
-                onChange={handleTransactionFile}
-                className="hidden"
-              />
-            </label>
-          </div>
-        </div>
-
-        {txPreview.length > 0 && (
-          <div className="space-y-2 pt-1">
-            <div className="max-h-40 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800 text-xs">
-              {txPreview.map((row) => (
-                <div key={row.lineNumber} className="flex items-center justify-between px-3 py-1.5">
-                  <span className="text-slate-200">
-                    L{row.lineNumber}: [{row.type}] {row.accountName} • {formatBRL(row.amount)} ({row.transactionDate})
-                  </span>
-                  {row.error ? (
-                    <span className="text-rose-400">{row.error}</span>
-                  ) : (
-                    <span className="text-teal-300">Pronto</span>
-                  )}
-                </div>
-              ))}
+      {/* PAINEL EXPANSÍVEL DE IMPORTAÇÃO CSV */}
+      {importOpen && (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-white font-semibold text-sm">Importar Lançamentos via CSV</h3>
+              <p className="text-xs text-slate-400">
+                Use separador <code>;</code> ou <code>,</code>, datas em <code>AAAA-MM-DD</code> ou{' '}
+                <code>DD/MM/AAAA</code> e tipos <code>despesa</code>, <code>receita</code> ou{' '}
+                <code>transferencia</code>.
+              </p>
+              <p className="text-xs text-slate-400">
+                Colunas:{' '}
+                <code>
+                  tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status
+                </code>
+              </p>
             </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCsvTemplate(
+                    'modelo_lancamentos.csv',
+                    `tipo;conta;conta_destino;categoria;valor;data_caixa;data_competencia;reembolso_previsto;fornecedor;descricao;status\ndespesa;Conta Corrente;;Aluguel / Financiamento;1200.00;${today};${today};0;;Aluguel;pago\ntransferencia;Conta Corrente;Cartão Nubank;;500.00;${today};${today};0;;Pagamento fatura;pago`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+              >
+                <Download size={14} />
+                <span>Baixar modelo</span>
+              </button>
+
+              <label className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-1.5 rounded-lg cursor-pointer">
+                <Upload size={14} />
+                <span>Selecionar CSV</span>
+                <input
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={handleTransactionFile}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          </div>
+
+          {txPreview.length > 0 && (
+            <div className="space-y-2 pt-1">
+              <div className="max-h-40 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800 text-xs">
+                {txPreview.map((row) => (
+                  <div
+                    key={row.lineNumber}
+                    className="flex items-center justify-between px-3 py-1.5"
+                  >
+                    <span className="text-slate-200">
+                      L{row.lineNumber}: [{row.type}] {row.accountName} •{' '}
+                      {formatBRL(row.amount)} ({row.transactionDate})
+                    </span>
+                    {row.error ? (
+                      <span className="text-rose-400">{row.error}</span>
+                    ) : (
+                      <span className="text-teal-300">Pronto</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={importing || txPreview.every((r) => Boolean(r.error))}
+                onClick={handleImportTransactions}
+                className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
+              >
+                {importing ? 'Importando...' : 'Confirmar Importação de Lançamentos'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* AVISO COMPACTO DE VALORES A RECEBER LINKANDO PARA RATEIOS */}
+      {pendingReimbursements.length > 0 && (
+        <div className="bg-amber-950/30 border border-amber-700/40 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-sm text-amber-200">
+            <HandCoins size={17} className="text-amber-300 shrink-0" />
+            <span>
+              Existem valores a receber: você tem{' '}
+              <strong>{pendingReimbursements.length}</strong> rateio(s) em aberto, totalizando{' '}
+              <strong>{formatBRL(totalPendingReimbursement)}</strong>.
+            </span>
+          </div>
+
+          {onOpenReimbursements && (
             <button
               type="button"
-              disabled={importing || txPreview.every((r) => Boolean(r.error))}
-              onClick={handleImportTransactions}
-              className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
+              onClick={onOpenReimbursements}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 px-3 py-1.5 text-xs font-semibold text-amber-200 transition cursor-pointer"
             >
-              {importing ? 'Importando...' : 'Confirmar Importação de Lançamentos'}
+              <span>Abrir Rateios →</span>
             </button>
-          </div>
-        )}
-      </div>
-
-      {/* REEMBOLSOS PENDENTES */}
-      {reimbursableParentList.length > 0 && (
-        <div className="bg-slate-900 border border-amber-800/50 rounded-2xl p-4 space-y-2">
-          <div className="flex items-center gap-2 text-amber-300 text-sm font-semibold">
-            <HandCoins size={16} />
-            <span>Controle de Reembolsos / Rateios</span>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {reimbursableParentList.map((parent) => {
-              const summary = getReimbursementSummary(parent, transactions);
-              return (
-                <div
-                  key={parent.id}
-                  className="bg-slate-800/80 border border-slate-700/70 rounded-xl p-3 text-xs space-y-1"
-                >
-                  <p className="font-semibold text-white truncate">
-                    {parent.counterparty || parent.description || 'Despesa com rateio'} ({parent.competence_date})
-                  </p>
-                  <p className="text-slate-300">
-                    Previsto: <strong>{formatBRL(summary.expected)}</strong> • Recebido:{' '}
-                    <strong className="text-teal-300">{formatBRL(summary.received)}</strong>
-                  </p>
-                  <p className="text-amber-300">
-                    Falta receber: <strong>{formatBRL(summary.pending)}</strong>
-                  </p>
-                </div>
-              );
-            })}
-          </div>
+          )}
         </div>
       )}
 
@@ -1014,6 +1131,21 @@ export function TransactionsPage() {
               <option value="pending">Pendente / Previsto</option>
             </select>
           </div>
+
+          {type === 'expense' && Number(expectedReimbursement) > 0 && (
+            <div className="sm:col-span-2 lg:col-span-5">
+              <label className="block text-xs text-slate-400 mb-1">
+                Pessoas do rateio (opcional, separe por vírgula)
+              </label>
+              <input
+                type="text"
+                value={debtorsInput}
+                onChange={(e) => setDebtorsInput(e.target.value)}
+                placeholder="Ex.: Maria, João, Pedro"
+                className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-sm text-white"
+              />
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
@@ -1049,319 +1181,380 @@ export function TransactionsPage() {
         </div>
       </form>
 
-      {/* LISTA DE LANÇAMENTOS */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-x-auto">
-        {loading ? (
-          <p className="p-5 text-sm text-slate-400">Carregando...</p>
-        ) : transactions.length === 0 ? (
-          <p className="p-5 text-sm text-slate-400">Nenhum lançamento registrado ainda.</p>
-        ) : (
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-800 text-xs text-slate-400">
-              <tr>
-                <th className="py-3 px-4">Data Caixa</th>
-                <th className="py-3 px-4">Competência</th>
-                <th className="py-3 px-4">Tipo / Categoria</th>
-                <th className="py-3 px-4">Conta</th>
-                <th className="py-3 px-4">Detalhes</th>
-                <th className="py-3 px-4 text-right">Valor</th>
-                <th className="py-3 px-4 text-right">Ações</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {transactions.map((tx) => {
-                const acc = accountMap.get(tx.account_id);
-                const toAcc = tx.to_account_id ? accountMap.get(tx.to_account_id) : null;
-                const cat = tx.category_id ? categoryMap.get(tx.category_id) : null;
+      {/* BARRA DE BUSCA E LISTA DE LANÇAMENTOS */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="relative flex-1 min-w-[240px]">
+            <Search
+              size={15}
+              className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setVisibleCount(INITIAL_VISIBLE_COUNT);
+              }}
+              placeholder="Buscar em todo o histórico por fornecedor, observação ou valor..."
+              className="w-full rounded-lg bg-slate-800 border border-slate-700 pl-9 pr-8 py-2 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-teal-400"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setVisibleCount(INITIAL_VISIBLE_COUNT);
+                }}
+                title="Limpar busca"
+                className="text-slate-400 hover:text-white absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
 
-                const isPositive = tx.type === 'income' || tx.type === 'reimbursement';
-                const isTransfer = tx.type === 'transfer';
-                const isEditing = editingId === tx.id;
-                const isConfirmingDelete = confirmDeleteId === tx.id;
-                const isDeleting = deletingId === tx.id;
+          <span className="text-xs text-slate-400">
+            Exibindo{' '}
+            <strong className="text-slate-200">{displayedTransactions.length}</strong> de{' '}
+            <strong className="text-slate-200">
+              {hasActiveSearch ? matchingTransactions.length : transactions.length}
+            </strong>
+            {hasActiveSearch ? ' (na busca)' : ''}
+          </span>
+        </div>
 
-                if (isEditing) {
-                  const editMatchingCats = categories.filter(
-                    (c) => c.is_active && c.type === editType
-                  );
-                  const editAvailableParents = reimbursableParentList.filter(
-                    (p) => p.id !== tx.id
-                  );
+        <div className="overflow-x-auto">
+          {loading ? (
+            <p className="p-5 text-sm text-slate-400">Carregando...</p>
+          ) : displayedTransactions.length === 0 ? (
+            <p className="p-5 text-sm text-slate-400">
+              {hasActiveSearch
+                ? 'Nenhum lançamento encontrado em todo o histórico para essa busca.'
+                : 'Nenhum lançamento registrado ainda.'}
+            </p>
+          ) : (
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-slate-800 text-xs text-slate-400">
+                <tr>
+                  <th className="py-3 px-4">Data Caixa</th>
+                  <th className="py-3 px-4">Competência</th>
+                  <th className="py-3 px-4">Tipo / Categoria</th>
+                  <th className="py-3 px-4">Conta</th>
+                  <th className="py-3 px-4">Detalhes</th>
+                  <th className="py-3 px-4 text-right">Valor</th>
+                  <th className="py-3 px-4 text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {displayedTransactions.map((tx) => {
+                  const acc = accountMap.get(tx.account_id);
+                  const toAcc = tx.to_account_id ? accountMap.get(tx.to_account_id) : null;
+                  const cat = tx.category_id ? categoryMap.get(tx.category_id) : null;
+
+                  const isPositive = tx.type === 'income' || tx.type === 'reimbursement';
+                  const isTransfer = tx.type === 'transfer';
+                  const isEditing = editingId === tx.id;
+                  const isConfirmingDelete = confirmDeleteId === tx.id;
+                  const isDeleting = deletingId === tx.id;
+
+                  if (isEditing) {
+                    const editMatchingCats = categories.filter(
+                      (c) => c.is_active && c.type === editType
+                    );
+                    const editAvailableParents = reimbursableParentList.filter(
+                      (p) => p.id !== tx.id
+                    );
+
+                    return (
+                      <tr
+                        key={tx.id}
+                        className="bg-slate-800/60 border-l-2 border-l-teal-400"
+                      >
+                        <td className="py-3 px-4 align-top">
+                          <input
+                            type="date"
+                            value={editTransactionDate}
+                            onChange={(e) => setEditTransactionDate(e.target.value)}
+                            className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          />
+                        </td>
+
+                        <td className="py-3 px-4 align-top">
+                          <input
+                            type="date"
+                            value={editCompetenceDate}
+                            onChange={(e) => setEditCompetenceDate(e.target.value)}
+                            className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          />
+                        </td>
+
+                        <td className="py-3 px-4 align-top space-y-1.5 min-w-[175px]">
+                          <select
+                            value={editType}
+                            onChange={(e) =>
+                              handleEditTypeChange(e.target.value as TransactionType)
+                            }
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          >
+                            <option value="expense">Despesa</option>
+                            <option value="income">Receita</option>
+                            <option value="transfer">Transferência</option>
+                            <option value="reimbursement">Reembolso Vinculado</option>
+                          </select>
+
+                          {(editType === 'expense' || editType === 'income') && (
+                            <select
+                              value={editCategoryId}
+                              onChange={(e) => setEditCategoryId(e.target.value)}
+                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                            >
+                              {editMatchingCats.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          {editType === 'reimbursement' && (
+                            <select
+                              value={editParentTxId}
+                              onChange={(e) => setEditParentTxId(e.target.value)}
+                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                            >
+                              {editAvailableParents.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {(p.counterparty || p.description || 'Despesa') +
+                                    ` (${formatBRL(Number(p.amount))})`}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 align-top space-y-1.5 min-w-[160px]">
+                          <select
+                            value={editAccountId}
+                            onChange={(e) => setEditAccountId(e.target.value)}
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          >
+                            {accounts.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {a.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          {editType === 'transfer' && (
+                            <select
+                              value={editToAccountId}
+                              onChange={(e) => setEditToAccountId(e.target.value)}
+                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                            >
+                              {accounts
+                                .filter((a) => a.id !== editAccountId)
+                                .map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    → {a.name}
+                                  </option>
+                                ))}
+                            </select>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 align-top space-y-1.5 min-w-[190px]">
+                          <input
+                            type="text"
+                            value={editCounterparty}
+                            onChange={(e) => setEditCounterparty(e.target.value)}
+                            placeholder="Fornecedor / pessoa"
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
+                          />
+                          <input
+                            type="text"
+                            value={editDescription}
+                            onChange={(e) => setEditDescription(e.target.value)}
+                            placeholder="Descrição"
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
+                          />
+                          {editType === 'expense' && (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] text-slate-400 shrink-0">
+                                Reemb. prev.:
+                              </span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={editExpectedReimbInput}
+                                onChange={(e) => setEditExpectedReimbInput(e.target.value)}
+                                className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-right text-xs text-white"
+                              />
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 align-top space-y-1.5 text-right min-w-[130px]">
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            value={editAmountInput}
+                            onChange={(e) => setEditAmountInput(e.target.value)}
+                            className="w-28 rounded-lg bg-slate-900 border border-teal-400 px-2 py-1.5 text-right text-xs text-white"
+                          />
+                          <select
+                            value={editStatus}
+                            onChange={(e) =>
+                              setEditStatus(e.target.value as TransactionStatus)
+                            }
+                            className="w-28 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-200"
+                          >
+                            <option value="paid">Pago</option>
+                            <option value="pending">Pendente</option>
+                          </select>
+                        </td>
+
+                        <td className="py-3 px-4 align-top text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={savingEdit}
+                              onClick={() => saveTransactionEdit(tx.id)}
+                              className="p-1.5 rounded bg-teal-400 text-slate-950 hover:bg-teal-300 disabled:opacity-50 cursor-pointer"
+                              title="Salvar alterações"
+                            >
+                              <Check size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingEdit}
+                              onClick={() => setEditingId(null)}
+                              className="p-1.5 rounded bg-slate-700 text-slate-200 hover:bg-slate-600 cursor-pointer"
+                              title="Cancelar edição"
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  }
 
                   return (
                     <tr
                       key={tx.id}
-                      className="bg-slate-800/60 border-l-2 border-l-teal-400"
+                      className={isConfirmingDelete ? 'bg-rose-950/20' : undefined}
                     >
-                      <td className="py-3 px-4 align-top">
-                        <input
-                          type="date"
-                          value={editTransactionDate}
-                          onChange={(e) => setEditTransactionDate(e.target.value)}
-                          className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                        />
-                      </td>
-
-                      <td className="py-3 px-4 align-top">
-                        <input
-                          type="date"
-                          value={editCompetenceDate}
-                          onChange={(e) => setEditCompetenceDate(e.target.value)}
-                          className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                        />
-                      </td>
-
-                      <td className="py-3 px-4 align-top space-y-1.5 min-w-[175px]">
-                        <select
-                          value={editType}
-                          onChange={(e) =>
-                            handleEditTypeChange(e.target.value as TransactionType)
-                          }
-                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                        >
-                          <option value="expense">Despesa</option>
-                          <option value="income">Receita</option>
-                          <option value="transfer">Transferência</option>
-                          <option value="reimbursement">Reembolso Vinculado</option>
-                        </select>
-
-                        {(editType === 'expense' || editType === 'income') && (
-                          <select
-                            value={editCategoryId}
-                            onChange={(e) => setEditCategoryId(e.target.value)}
-                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                          >
-                            {editMatchingCats.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.name}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-
-                        {editType === 'reimbursement' && (
-                          <select
-                            value={editParentTxId}
-                            onChange={(e) => setEditParentTxId(e.target.value)}
-                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                          >
-                            {editAvailableParents.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {(p.counterparty || p.description || 'Despesa') +
-                                  ` (${formatBRL(Number(p.amount))})`}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-4 align-top space-y-1.5 min-w-[160px]">
-                        <select
-                          value={editAccountId}
-                          onChange={(e) => setEditAccountId(e.target.value)}
-                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                        >
-                          {accounts.map((a) => (
-                            <option key={a.id} value={a.id}>
-                              {a.name}
-                            </option>
-                          ))}
-                        </select>
-
-                        {editType === 'transfer' && (
-                          <select
-                            value={editToAccountId}
-                            onChange={(e) => setEditToAccountId(e.target.value)}
-                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                          >
-                            {accounts
-                              .filter((a) => a.id !== editAccountId)
-                              .map((a) => (
-                                <option key={a.id} value={a.id}>
-                                  → {a.name}
-                                </option>
-                              ))}
-                          </select>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-4 align-top space-y-1.5 min-w-[190px]">
-                        <input
-                          type="text"
-                          value={editCounterparty}
-                          onChange={(e) => setEditCounterparty(e.target.value)}
-                          placeholder="Fornecedor / pessoa"
-                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white"
-                        />
-                        <input
-                          type="text"
-                          value={editDescription}
-                          onChange={(e) => setEditDescription(e.target.value)}
-                          placeholder="Descrição"
-                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
-                        />
-                        {editType === 'expense' && (
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-[11px] text-slate-400 shrink-0">
-                              Reemb. prev.:
+                      <td className="py-3 px-4 text-slate-300">{tx.transaction_date}</td>
+                      <td className="py-3 px-4 text-slate-400">{tx.competence_date}</td>
+                      <td className="py-3 px-4">
+                        {isTransfer ? (
+                          <span className="inline-flex items-center gap-1 text-sky-400 font-medium">
+                            <ArrowRightLeft size={14} /> Transferência
+                          </span>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-white font-medium">
+                              {cat?.name ?? tx.type}
                             </span>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={editExpectedReimbInput}
-                              onChange={(e) => setEditExpectedReimbInput(e.target.value)}
-                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-right text-xs text-white"
-                            />
+                            {tx.type === 'reimbursement' && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60">
+                                Reembolso
+                              </span>
+                            )}
+                            {tx.status === 'pending' && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                                Pendente
+                              </span>
+                            )}
                           </div>
                         )}
                       </td>
-
-                      <td className="py-3 px-4 align-top space-y-1.5 text-right min-w-[130px]">
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0.01"
-                          value={editAmountInput}
-                          onChange={(e) => setEditAmountInput(e.target.value)}
-                          className="w-28 rounded-lg bg-slate-900 border border-teal-400 px-2 py-1.5 text-right text-xs text-white"
-                        />
-                        <select
-                          value={editStatus}
-                          onChange={(e) =>
-                            setEditStatus(e.target.value as TransactionStatus)
-                          }
-                          className="w-28 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-200"
-                        >
-                          <option value="paid">Pago</option>
-                          <option value="pending">Pendente</option>
-                        </select>
+                      <td className="py-3 px-4 text-slate-300">
+                        {isTransfer
+                          ? `${acc?.name ?? ''} → ${toAcc?.name ?? ''}`
+                          : acc?.name ?? '—'}
                       </td>
-
-                      <td className="py-3 px-4 align-top text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={savingEdit}
-                            onClick={() => saveTransactionEdit(tx.id)}
-                            className="p-1.5 rounded bg-teal-400 text-slate-950 hover:bg-teal-300 disabled:opacity-50 cursor-pointer"
-                            title="Salvar alterações"
-                          >
-                            <Check size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={savingEdit}
-                            onClick={() => setEditingId(null)}
-                            className="p-1.5 rounded bg-slate-700 text-slate-200 hover:bg-slate-600 cursor-pointer"
-                            title="Cancelar edição"
-                          >
-                            <X size={14} />
-                          </button>
-                        </div>
+                      <td className="py-3 px-4 text-slate-400">
+                        {[tx.counterparty, tx.description].filter(Boolean).join(' • ') || '—'}
+                      </td>
+                      <td
+                        className={`py-3 px-4 text-right font-semibold ${
+                          isTransfer
+                            ? 'text-sky-400'
+                            : isPositive
+                            ? 'text-teal-300'
+                            : 'text-rose-400'
+                        }`}
+                      >
+                        {formatBRL(Number(tx.amount))}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        {isConfirmingDelete ? (
+                          <div className="inline-flex items-center gap-2">
+                            <span className="text-xs text-rose-300 font-medium">
+                              Confirmar exclusão?
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => handleDelete(tx.id)}
+                              className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                            >
+                              {isDeleting ? 'Excluindo...' : 'Sim, excluir'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs cursor-pointer"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => startEditTransaction(tx)}
+                              className="inline-flex items-center gap-1 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+                              title="Editar lançamento"
+                            >
+                              <Pencil size={13} />
+                              <span>Editar</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => requestDelete(tx.id)}
+                              className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-rose-400 cursor-pointer"
+                              title="Excluir lançamento"
+                            >
+                              <Trash2 size={13} />
+                              <span>Excluir</span>
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
-                }
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
 
-                return (
-                  <tr
-                    key={tx.id}
-                    className={isConfirmingDelete ? 'bg-rose-950/20' : undefined}
-                  >
-                    <td className="py-3 px-4 text-slate-300">{tx.transaction_date}</td>
-                    <td className="py-3 px-4 text-slate-400">{tx.competence_date}</td>
-                    <td className="py-3 px-4">
-                      {isTransfer ? (
-                        <span className="inline-flex items-center gap-1 text-sky-400 font-medium">
-                          <ArrowRightLeft size={14} /> Transferência
-                        </span>
-                      ) : (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-white font-medium">
-                            {cat?.name ?? tx.type}
-                          </span>
-                          {tx.type === 'reimbursement' && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60">
-                              Reembolso
-                            </span>
-                          )}
-                          {tx.status === 'pending' && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
-                              Pendente
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-slate-300">
-                      {isTransfer ? `${acc?.name ?? ''} → ${toAcc?.name ?? ''}` : acc?.name ?? '—'}
-                    </td>
-                    <td className="py-3 px-4 text-slate-400">
-                      {[tx.counterparty, tx.description].filter(Boolean).join(' • ') || '—'}
-                    </td>
-                    <td
-                      className={`py-3 px-4 text-right font-semibold ${
-                        isTransfer
-                          ? 'text-sky-400'
-                          : isPositive
-                          ? 'text-teal-300'
-                          : 'text-rose-400'
-                      }`}
-                    >
-                      {formatBRL(Number(tx.amount))}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      {isConfirmingDelete ? (
-                        <div className="inline-flex items-center gap-2">
-                          <span className="text-xs text-rose-300 font-medium">
-                            Confirmar exclusão?
-                          </span>
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => handleDelete(tx.id)}
-                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
-                          >
-                            {isDeleting ? 'Excluindo...' : 'Sim, excluir'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs cursor-pointer"
-                          >
-                            Cancelar
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="inline-flex items-center gap-3">
-                          <button
-                            type="button"
-                            onClick={() => startEditTransaction(tx)}
-                            className="inline-flex items-center gap-1 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
-                            title="Editar lançamento"
-                          >
-                            <Pencil size={13} />
-                            <span>Editar</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => requestDelete(tx.id)}
-                            className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-rose-400 cursor-pointer"
-                            title="Excluir lançamento"
-                          >
-                            <Trash2 size={13} />
-                            <span>Excluir</span>
-                          </button>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        {!loading && !hasActiveSearch && remainingCount > 0 && (
+          <div className="p-3.5 border-t border-slate-800 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((prev) => prev + LOAD_MORE_STEP)}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-4 py-2 text-xs font-medium text-teal-300 transition cursor-pointer"
+            >
+              <span>Mostrar mais ({remainingCount} restantes)</span>
+            </button>
+          </div>
         )}
       </div>
     </div>

@@ -13,6 +13,8 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   RotateCcw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
@@ -130,6 +132,9 @@ export function BudgetsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Painel expansível de importação CSV
+  const [importOpen, setImportOpen] = useState(false);
 
   // Novo item de orçamento
   const [type, setType] = useState<CategoryType>('expense');
@@ -586,6 +591,7 @@ export function BudgetsPage() {
     }
 
     setBudPreview([]);
+    setImportOpen(false);
     setFeedback(`${validRows.length} item(ns) de orçamento importado(s).`);
     await loadData();
   };
@@ -634,6 +640,16 @@ export function BudgetsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setImportOpen((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-2 text-xs font-medium text-slate-200 transition cursor-pointer"
+          >
+            <Upload size={14} className="text-teal-300" />
+            <span>Importar CSV</span>
+            {importOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+
           <button
             type="button"
             disabled={copyingPrev}
@@ -730,67 +746,85 @@ export function BudgetsPage() {
         </div>
       </section>
 
-      {/* IMPORTAR ORÇAMENTO VIA CSV */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-white font-semibold text-sm">Importar Orçamento (CSV)</h3>
-            <p className="text-xs text-slate-400">
-              Colunas: <code>ano;mes;categoria;tipo;orcado_inicial;orcado_retificado;fornecedor;observacao</code>
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() =>
-                downloadCsvTemplate(
-                  'modelo_orcamento.csv',
-                  `ano;mes;categoria;tipo;orcado_inicial;orcado_retificado;fornecedor;observacao\n${year};${month};Assinaturas Digitais;despesa;100.00;;Spotify;Plano mensal`
-                )
-              }
-              className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
-            >
-              <Download size={14} />
-              <span>Baixar modelo</span>
-            </button>
-
-            <label className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-1.5 rounded-lg cursor-pointer">
-              <Upload size={14} />
-              <span>Selecionar CSV</span>
-              <input type="file" accept=".csv,text/csv" onChange={handleBudgetFile} className="hidden" />
-            </label>
-          </div>
-        </div>
-
-        {budPreview.length > 0 && (
-          <div className="space-y-2 pt-1">
-            <div className="max-h-40 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800 text-xs">
-              {budPreview.map((row) => (
-                <div key={row.lineNumber} className="flex items-center justify-between px-3 py-1.5">
-                  <span className="text-slate-200">
-                    L{row.lineNumber}: {row.month}/{row.year} • {row.categoryName} •{' '}
-                    {formatBRL(row.rectified_amount ?? row.initial_amount)}
-                    {row.rectified_amount !== null ? ' (retificado)' : ''}
-                  </span>
-                  {row.error ? (
-                    <span className="text-rose-400">{row.error}</span>
-                  ) : (
-                    <span className="text-teal-300">Pronta</span>
-                  )}
-                </div>
-              ))}
+      {/* PAINEL EXPANSÍVEL DE IMPORTAÇÃO CSV */}
+      {importOpen && (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-white font-semibold text-sm">Importar Orçamento via CSV</h3>
+              <p className="text-xs text-slate-400">
+                Use separador <code>;</code> ou <code>,</code> e deixe{' '}
+                <code>orcado_retificado</code> em branco quando o item ainda não tiver sido
+                retificado.
+              </p>
+              <p className="text-xs text-slate-400">
+                Colunas:{' '}
+                <code>
+                  ano;mes;categoria;tipo;orcado_inicial;orcado_retificado;fornecedor;observacao
+                </code>
+              </p>
             </div>
-            <button
-              type="button"
-              disabled={importing || budPreview.every((r) => Boolean(r.error))}
-              onClick={handleImportBudgets}
-              className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
-            >
-              {importing ? 'Importando...' : 'Confirmar Importação de Orçamento'}
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCsvTemplate(
+                    'modelo_orcamento.csv',
+                    `ano;mes;categoria;tipo;orcado_inicial;orcado_retificado;fornecedor;observacao\n${year};${month};Assinaturas Digitais;despesa;100.00;;Spotify;Plano mensal`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+              >
+                <Download size={14} />
+                <span>Baixar modelo</span>
+              </button>
+
+              <label className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium px-3 py-1.5 rounded-lg cursor-pointer">
+                <Upload size={14} />
+                <span>Selecionar CSV</span>
+                <input
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={handleBudgetFile}
+                  className="hidden"
+                />
+              </label>
+            </div>
           </div>
-        )}
-      </div>
+
+          {budPreview.length > 0 && (
+            <div className="space-y-2 pt-1">
+              <div className="max-h-40 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800 text-xs">
+                {budPreview.map((row) => (
+                  <div
+                    key={row.lineNumber}
+                    className="flex items-center justify-between px-3 py-1.5"
+                  >
+                    <span className="text-slate-200">
+                      L{row.lineNumber}: {row.month}/{row.year} • {row.categoryName} •{' '}
+                      {formatBRL(row.rectified_amount ?? row.initial_amount)}
+                      {row.rectified_amount !== null ? ' (retificado)' : ''}
+                    </span>
+                    {row.error ? (
+                      <span className="text-rose-400">{row.error}</span>
+                    ) : (
+                      <span className="text-teal-300">Pronta</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={importing || budPreview.every((r) => Boolean(r.error))}
+                onClick={handleImportBudgets}
+                className="bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
+              >
+                {importing ? 'Importando...' : 'Confirmar Importação de Orçamento'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* FORMULÁRIO DE NOVO ITEM */}
       <form

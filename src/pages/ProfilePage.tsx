@@ -8,12 +8,44 @@ import {
   LogOut,
   CheckCircle2,
   AlertTriangle,
+  Download,
+  FileJson,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
+import type { Account, Budget, Category, Transaction } from '../types/database';
+
+function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (str.includes(';') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildCsvContent(headers: string[], rows: unknown[][]): string {
+  const headerLine = headers.map(escapeCsvCell).join(';');
+  const dataLines = rows.map((row) => row.map(escapeCsvCell).join(';'));
+  return [headerLine, ...dataLines].join('\r\n');
+}
+
+function triggerDownload(filename: string, content: string, mimeType: string) {
+  const blob = new Blob(['\uFEFF' + content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
 
 export function ProfilePage() {
   const { user, signOut } = useAuth();
+  const today = new Date().toISOString().slice(0, 10);
 
   // Nome de exibição (public.profiles + user_metadata)
   const [fullName, setFullName] = useState('');
@@ -30,6 +62,10 @@ export function ProfilePage() {
 
   // Outras sessões
   const [signingOutAll, setSigningOutAll] = useState(false);
+
+  // Backup / Exportação
+  const [exportingJson, setExportingJson] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   // Limpar todos os dados
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
@@ -71,6 +107,187 @@ export function ProfilePage() {
       active = false;
     };
   }, [user]);
+
+  const fetchAllUserRecords = async (userId: string) => {
+    const [accRes, catRes, budRes, txRes] = await Promise.all([
+      supabase.from('accounts').select('*').eq('user_id', userId).order('created_at', { ascending: true }),
+      supabase.from('categories').select('*').eq('user_id', userId).order('name', { ascending: true }),
+      supabase.from('budgets').select('*').eq('user_id', userId).order('year', { ascending: true }).order('month', { ascending: true }),
+      supabase.from('transactions').select('*').eq('user_id', userId).order('transaction_date', { ascending: false }),
+    ]);
+
+    if (accRes.error || catRes.error || budRes.error || txRes.error) {
+      throw new Error(
+        accRes.error?.message ||
+          catRes.error?.message ||
+          budRes.error?.message ||
+          txRes.error?.message ||
+          'Erro ao buscar dados para exportação.'
+      );
+    }
+
+    return {
+      accounts: (accRes.data ?? []) as Account[],
+      categories: (catRes.data ?? []) as Category[],
+      budgets: (budRes.data ?? []) as Budget[],
+      transactions: (txRes.data ?? []) as Transaction[],
+    };
+  };
+
+  const handleExportJsonBackup = async () => {
+    if (!user) return;
+    setError(null);
+    setFeedback(null);
+    setExportingJson(true);
+
+    try {
+      const data = await fetchAllUserRecords(user.id);
+      const payload = {
+        app: 'regua',
+        exportedAt: new Date().toISOString(),
+        user: {
+          id: user.id,
+          email: user.email ?? null,
+          fullName: fullName.trim() || null,
+        },
+        counts: {
+          accounts: data.accounts.length,
+          categories: data.categories.length,
+          budgets: data.budgets.length,
+          transactions: data.transactions.length,
+        },
+        ...data,
+      };
+
+      triggerDownload(
+        `regua-backup-${today}.json`,
+        JSON.stringify(payload, null, 2),
+        'application/json;charset=utf-8;'
+      );
+      setFeedback(`Backup JSON (regua-backup-${today}.json) gerado com sucesso.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao exportar backup JSON.');
+    } finally {
+      setExportingJson(false);
+    }
+  };
+
+  const handleExportCsvFiles = async () => {
+    if (!user) return;
+    setError(null);
+    setFeedback(null);
+    setExportingCsv(true);
+
+    try {
+      const { accounts, categories, budgets, transactions } = await fetchAllUserRecords(user.id);
+      const accountById = new Map(accounts.map((a) => [a.id, a]));
+      const categoryById = new Map(categories.map((c) => [c.id, c]));
+
+      const accCsv = buildCsvContent(
+        ['nome', 'tipo', 'saldo_inicial', 'data_base', 'dia_fechamento', 'dia_vencimento', 'ativa'],
+        accounts.map((a) => [
+          a.name,
+          a.type,
+          Number(a.initial_balance).toFixed(2),
+          a.initial_balance_date,
+          a.closing_day ?? '',
+          a.due_day ?? '',
+          a.is_active ? 'sim' : 'nao',
+        ])
+      );
+
+      const catCsv = buildCsvContent(
+        ['nome', 'tipo', 'classe', 'prioridade', 'cor', 'ativa'],
+        categories.map((c) => [
+          c.name,
+          c.type === 'income' ? 'receita' : 'despesa',
+          c.class_name ?? '',
+          c.priority ?? '',
+          c.color,
+          c.is_active ? 'sim' : 'nao',
+        ])
+      );
+
+      const budCsv = buildCsvContent(
+        ['ano', 'mes', 'categoria', 'tipo', 'orcado_inicial', 'orcado_retificado', 'fornecedor', 'observacao'],
+        budgets.map((b) => {
+          const cat = categoryById.get(b.category_id);
+          return [
+            b.year,
+            b.month,
+            cat?.name ?? b.category_id,
+            cat?.type === 'income' ? 'receita' : 'despesa',
+            Number(b.initial_amount).toFixed(2),
+            b.rectified_amount !== null && b.rectified_amount !== undefined
+              ? Number(b.rectified_amount).toFixed(2)
+              : '',
+            b.counterparty ?? '',
+            b.notes ?? '',
+          ];
+        })
+      );
+
+      const txCsv = buildCsvContent(
+        [
+          'tipo',
+          'conta',
+          'conta_destino',
+          'categoria',
+          'valor',
+          'data_caixa',
+          'data_competencia',
+          'reembolso_previsto',
+          'fornecedor',
+          'descricao',
+          'status',
+        ],
+        transactions.map((t) => {
+          const acc = accountById.get(t.account_id);
+          const toAcc = t.to_account_id ? accountById.get(t.to_account_id) : undefined;
+          const cat = t.category_id ? categoryById.get(t.category_id) : undefined;
+          const typeLabel =
+            t.type === 'income'
+              ? 'receita'
+              : t.type === 'expense'
+              ? 'despesa'
+              : t.type === 'transfer'
+              ? 'transferencia'
+              : 'reembolso';
+
+          return [
+            typeLabel,
+            acc?.name ?? t.account_id,
+            toAcc?.name ?? '',
+            cat?.name ?? '',
+            Number(t.amount).toFixed(2),
+            t.transaction_date,
+            t.competence_date,
+            Number(t.expected_reimbursement || 0).toFixed(2),
+            t.counterparty ?? '',
+            t.description ?? '',
+            t.status === 'pending' ? 'pendente' : 'pago',
+          ];
+        })
+      );
+
+      triggerDownload(`regua-contas-${today}.csv`, accCsv, 'text/csv;charset=utf-8;');
+      setTimeout(() => {
+        triggerDownload(`regua-categorias-${today}.csv`, catCsv, 'text/csv;charset=utf-8;');
+      }, 120);
+      setTimeout(() => {
+        triggerDownload(`regua-orcamento-${today}.csv`, budCsv, 'text/csv;charset=utf-8;');
+      }, 240);
+      setTimeout(() => {
+        triggerDownload(`regua-lancamentos-${today}.csv`, txCsv, 'text/csv;charset=utf-8;');
+      }, 360);
+
+      setFeedback('Arquivos CSV (contas, categorias, orçamento e lançamentos) exportados.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao exportar CSVs.');
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   const handleSaveName = async (e: FormEvent) => {
     e.preventDefault();
@@ -179,7 +396,6 @@ export function ProfilePage() {
   };
 
   const deleteAllUserFinancialData = async (userId: string) => {
-    // Ordem respeitando chaves estrangeiras: primeiro transações, depois orçamentos, depois categorias e contas
     const txDel = await supabase.from('transactions').delete().eq('user_id', userId);
     if (txDel.error) throw new Error(txDel.error.message);
 
@@ -223,13 +439,11 @@ export function ProfilePage() {
       await deleteAllUserFinancialData(user.id);
       await supabase.from('profiles').delete().eq('id', user.id);
 
-      // Tenta invocar Edge Function caso exista no projeto para remover auth.users
       const { error: fnError } = await supabase.functions.invoke('delete-user-account');
 
       await signOut();
 
       if (fnError) {
-        // Caso ainda não haja Edge Function configurada, os dados e o perfil já foram removidos e a sessão encerrada
         console.warn('Edge Function delete-user-account não configurada:', fnError.message);
       }
     } catch (err: unknown) {
@@ -243,7 +457,7 @@ export function ProfilePage() {
       <div>
         <h2 className="text-2xl font-bold text-white">Meu Perfil e Autogestão</h2>
         <p className="text-sm text-slate-400">
-          Gerencie seus dados de acesso, sessões e ações irreversíveis da sua conta na Régua.
+          Gerencie seus dados de acesso, exporte backups, encerre sessões e controle ações irreversíveis da sua conta na Régua.
         </p>
       </div>
 
@@ -392,6 +606,39 @@ export function ProfilePage() {
               {signingOutAll ? 'Encerrando...' : 'Encerrar outras sessões'}
             </button>
           </div>
+        </div>
+      </section>
+
+      {/* BACKUP E EXPORTAÇÃO DE DADOS */}
+      <section className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+        <div className="flex items-center gap-2 text-white font-semibold">
+          <Download size={18} className="text-teal-300" />
+          <h3>Backup e Exportação de Dados</h3>
+        </div>
+        <p className="text-xs text-slate-400">
+          Baixe uma cópia dos seus dados antes de limpar a base ou excluir sua conta. O formato JSON preserva o pacote completo e os CSVs seguem o padrão compatível com planilha e importação.
+        </p>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={exportingJson || exportingCsv}
+            onClick={handleExportJsonBackup}
+            className="inline-flex items-center gap-2 rounded-xl bg-teal-400 hover:bg-teal-300 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950 transition cursor-pointer"
+          >
+            <FileJson size={15} />
+            <span>{exportingJson ? 'Gerando JSON...' : 'Baixar Backup Completo (JSON)'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={exportingJson || exportingCsv}
+            onClick={handleExportCsvFiles}
+            className="inline-flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 px-4 py-2 text-xs font-medium text-slate-200 transition cursor-pointer"
+          >
+            <FileSpreadsheet size={15} className="text-sky-400" />
+            <span>{exportingCsv ? 'Gerando CSVs...' : 'Exportar Planilhas (CSV)'}</span>
+          </button>
         </div>
       </section>
 
